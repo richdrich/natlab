@@ -1,6 +1,13 @@
 # Raspberry Pi lab router
 
-`pi/natlab` turns a Raspberry Pi 4 into a Wi-Fi test router whose IP configuration is a setting. The Pi's Ethernet port is the uplink to the home router, and its built-in Wi-Fi is the test network (SSID `natlab`). It is one script: copy it to the Pi, install, set modes, and clean it off again.
+`pi/natlab` turns a Raspberry Pi 4 into a Wi-Fi test router whose IP configuration is a setting. The Pi's Ethernet port is the uplink to the home router, and its built-in Wi-Fi is the test network (SSID `natlab`). It is one script: copy it to the Pi, install, set modes, test the lab with `selftest`, and clean it off again.
+
+```
+home router ──eth0── Pi 4 ──br-natlab──┬── wlan0 (access point) ── phone
+                                        └── natlab-t0 ── selftest client (network namespace)
+```
+
+The Wi-Fi is a port of a bridge, `br-natlab`. Every lab service and rule works on the bridge, so the selftest's virtual client gets exactly what a phone gets.
 
 ## What you need
 
@@ -54,7 +61,7 @@ ssh -t <user>@<host>.local sudo ./natlab install --country NZ
 ```
 
 Install does these things:
-- Adds the packages it needs (hostapd, dnsmasq-base, unbound, radvd, nftables, ndppd, tayga, qrencode).
+- Adds the packages it needs (hostapd, dnsmasq-base, unbound, radvd, nftables, tayga, qrencode, tcpdump, udhcpc).
 - Starts the access point in the `dual` preset.
 - Prints the status and a QR code for the Wi-Fi network. Scan the code with the phone's camera to join.
 - Generates a random Wi-Fi passphrase. `sudo natlab wifi` shows it and the QR code again.
@@ -115,9 +122,56 @@ To see the mode, what the app should report, the services and the connected devi
 natlab status
 ```
 
-The lab gets native IPv6 by acting as an NDP (Neighbor Discovery Protocol) proxy for the home network's /64. If the Pi has no global IPv6 address, it falls back to NAT66 (IPv6 behind a NAT), and `status` says so. If the home prefix changes, run `sudo natlab apply`.
+### How native IPv6 works
 
-## 5. Update or remove
+Lab devices take addresses from the home network's /64, so the home router looks for them on the Pi's Ethernet side. Three pieces make that work:
+
+- **The NDP proxy:** a small daemon (`natlab-ndp`) watches the lab bridge for addresses in the /64 and adds a kernel proxy entry on `eth0` for each one. The kernel then answers the router's NDP (Neighbor Discovery Protocol) lookups for that address at once. Entries not seen for 15 minutes expire.
+- **The routing rules:** traffic the Pi forwards to the /64 (from `eth0`, from NAT64, or from another lab device) is looked up in routing table 77, which sends it into the lab. The Pi's own traffic uses the normal routes, so the Pi still reaches home hosts over IPv6. Routing the whole /64 into the lab would cut off SSH over IPv6.
+- **The lab ULA:** devices also get an address from the lab's ULA (unique local address) prefix `fd77:6e61:746c::/64`, where the lab's DNS server lives.
+
+If the Pi has no global IPv6 address, the lab falls back to NAT66 (IPv6 behind a NAT), and `status` says so. If the home prefix changes, run `sudo natlab apply`.
+
+Debian's ndppd (0.2.4) was tried first and dropped. It loses the first answer from a new device, leaving a new address unreachable for 30 s or more, and its `autowire` setting adds no routes.
+
+## 5. Test the lab
+
+`selftest` checks the lab without a phone. It adds a virtual client to the lab bridge in a network namespace (`natlab-test`), puts the lab through each preset, and has the client join afresh each time. It checks DHCP, routing, DNS, DNS64, NAT64 and NAT behaviour (with STUN, Session Traversal Utilities for NAT), then puts back the mode the lab was in. It takes about 3 minutes, and Wi-Fi devices on the lab see the same mode changes while it runs.
+
+```
+ssh -t <user>@<host>.local sudo natlab selftest
+```
+
+Add `--verbose` to see the client's addresses and routes after each join, and the output of any failing check. It exits non-zero if any check fails.
+
+| Step | Checks |
+|---|---|
+| `dual` | DHCPv4 lease; IPv4 and IPv6 reach the internet; DNS over both; IPv4 STUN mapping independent of destination; IPv6 STUN mapped address is the client's own |
+| `v4only` | IPv4 works; no address from the lab prefix; no IPv6 route out |
+| `v6only` | no DHCPv4 lease; no IPv4; IPv6 works; NAT64 prefix not routed |
+| `nat64` | no DHCPv4 lease; IPv6 works; DNS64 synthesises `ipv4only.arpa`; `64:ff9b::1.1.1.1` answers through NAT64; PREF64 configured |
+| `symmetric` | IPv4 works; STUN shows a new mapping per destination |
+| IPv4 blocked mid-session | client keeps its IPv4 address; IPv4 fails; IPv6 still works |
+| IPv6 blocked mid-session | client keeps its IPv6 address; IPv6 fails; IPv4 still works |
+| impairment | the gateway answers in under 100 ms, then takes 300 ms or more with `--delay 300` |
+
+It also reports how long the client waits for its first IPv6 reply after joining, which shows how quickly the NDP proxy works.
+
+The selftest doesn't cover inbound traffic to the client (open versus firewalled IPv6), which needs a peer outside the home network, or anything a phone does differently from a Linux client.
+
+### Results on a Starlink connection
+
+On Starlink, IPv4 is behind carrier-grade NAT (CGNAT), and IPv6 is native but the Starlink router blocks unsolicited inbound IPv6. In the `dual` preset an iPhone's Bingle popover showed the same as on the home Wi-Fi: IPv4 Restricted cone, IPv6 Direct out only, IPv6 in use. So the lab's `--ipv6 open` can't be more open than that on Starlink.
+
+## 6. Diagnose
+
+- **`sudo natlab diag`:** one read-only report covering forwarding settings, the bridge, the firewall table with packet counters, routes, the IPv6 rules and table 77, neighbours, NDP proxy entries, DHCP leases and recent service logs.
+- **`sudo natlab capture`:** prints packets for 20 s. The default filter shows IPv6 neighbour discovery and router advertisements, plus IPv6 traffic for the lab's prefix.
+  - `--seconds <n>` sets the duration.
+  - `--if lan|lab|wlan|nat64|both` picks the interfaces. The default `both` is `eth0` and the bridge.
+  - Anything after the options is a tcpdump filter, for example `sudo natlab capture --if lab "udp and not port 53"`.
+
+## 7. Update or remove
 
 To update, copy the new script and run install again. Your settings, passphrase and mode are kept:
 
@@ -138,21 +192,28 @@ ssh -t <user>@<host>.local sudo natlab clean --purge
 ```
 
 Clean does these things:
-- Stops and deletes natlab's services, its firewall table, its configuration (`/etc/natlab`) and the script itself.
+- Stops and deletes natlab's services, the bridge, the selftest namespace, its firewall table, routing table 77 and its rules, the NDP proxy entries, its configuration (`/etc/natlab`) and the script itself.
 - Restores the IP forwarding settings it found.
 - Hands the Wi-Fi back to NetworkManager.
 
 ## Troubleshooting
 
+Start with `sudo natlab selftest --verbose` and `sudo natlab diag`. Then:
+
 - The access point doesn't appear: `journalctl -u natlab-hostapd -b`
 - No addresses: `journalctl -u natlab-dhcp -u natlab-radvd -b`
 - No DNS: `journalctl -u natlab-dns -b`
-- NAT64: `journalctl -u natlab-tayga -b`
-- Native IPv6: `journalctl -u natlab-ndppd -b`
-- Re-run the whole setup for the current mode: `sudo natlab apply`
+- NAT64: `journalctl -u natlab-tayga -b`, and `sudo natlab capture --if nat64 "icmp or icmp6"`
+- Native IPv6: `journalctl -u natlab-ndp -b` lists each address the proxy has added. Use `sudo natlab capture` to watch the router's lookups and the answers.
+- To re-run the whole setup for the current mode: `sudo natlab apply`
+
+Lessons from the first hardware run:
+- `/run` is mounted `noexec`, so scripts that must be executed live in `/var/lib/natlab`.
+- udhcpc runs its hook with a minimal PATH, so the hook names `ip` by its full path.
 
 ## Limits
 
 - **Impairment** applies only to traffic towards the device.
+- **The Pi itself** can't reach a lab device's address in the home /64. Its own traffic uses the normal routes, which send it out of `eth0`. Devices reach the Pi on the lab addresses (`192.168.77.1` and `fd77:6e61:746c::1`).
 - **Wi-Fi** is 2.4 GHz only.
 - **More open modes:** full cone, restricted cone and open IPv4 can't come from behind the home NAT. They need the AWS slots (phase 2).
