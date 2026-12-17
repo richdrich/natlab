@@ -1,0 +1,4 @@
+tmp/
+.claude/worktrees/
+*.key
+*.conf.local
