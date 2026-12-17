@@ -54,7 +54,7 @@ A Pi behind the home NAT can't be more open than that NAT. For more open modes, 
 | Symmetric, UDP blocked, short binding timeout | as on the Pi |
 | IPv6 open or firewalled | addresses from an AWS /80 prefix delegation |
 
-The stack is created and deleted on demand. It is TestNet only, has no SSH (it uses SSM Session Manager), and its management API is reachable only through the tunnel. A later phase runs `bingle_cli` inside the slots for an automated matrix of modes.
+The stack is created and deleted on demand. It is for test traffic only, has no SSH (it uses SSM Session Manager), and its management API is reachable only through the tunnel. A later phase runs a client under test inside the slots, for an automated matrix of modes.
 
 ### Configurator
 
@@ -74,5 +74,5 @@ A small web app on the Pi, reachable from the LAN only:
 
 1. Pi: a setup script, the mode engine and a selftest. **Done** (`pi/natlab`). The configurator page is still to do; until then, modes are set over SSH.
 2. AWS: a CloudFormation stack and script (`up`, `down`, `status`), the slot modes, and the Pi-to-slot tunnel. On a Starlink uplink this is also the only way to get open inbound IPv6, because the Starlink router blocks it.
-3. A `bingle_cli` matrix runner on the slots.
+3. A matrix runner on the slots, which runs a client under test in every mode.
 4. One page per mode saying what the app should report.
