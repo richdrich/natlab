@@ -16,8 +16,8 @@ Install [Raspberry Pi Imager](https://www.raspberrypi.com/software/) on the Mac.
 2. **OS:** Raspberry Pi OS (other), then **Raspberry Pi OS Lite (64-bit)**.
 3. **Storage:** the microSD card.
 4. **Customisation:**
-   - **Hostname:** `natlab`.
-   - **Username and password:** your choice. The commands below write it as `<user>`.
+   - **Hostname:** your choice, for example `natlab`. The commands below write it as `<host>`; the Mac reaches the Pi as `<host>.local`.
+   - **Username and password:** your choice. The commands below write the username as `<user>`.
    - **Locale and time zone:** yours.
    - **Wi-Fi:** leave it unset. The lab takes over the Wi-Fi, so the Pi must reach the network by Ethernet.
    - **SSH:** turn it on, with public-key authentication. Paste your Mac's public key (`cat ~/.ssh/id_ed25519.pub`).
@@ -30,7 +30,7 @@ Put the card in the Pi, connect it to the home router by Ethernet, then power it
 From the Mac:
 
 ```
-ssh <user>@natlab.local
+ssh <user>@<host>.local
 ```
 
 Then bring the Pi up to date and reboot:
@@ -44,13 +44,13 @@ sudo apt update && sudo apt full-upgrade -y && sudo reboot
 Copy the script from the Mac:
 
 ```
-scp ~/dev/natlab/pi/natlab <user>@natlab.local:
+scp ~/dev/natlab/pi/natlab <user>@<host>.local:
 ```
 
 Install it, giving your two-letter Wi-Fi country code:
 
 ```
-ssh -t <user>@natlab.local sudo ./natlab install --country NZ
+ssh -t <user>@<host>.local sudo ./natlab install --country NZ
 ```
 
 Install does these things:
@@ -67,7 +67,7 @@ It starts again at boot.
 
 ## 4. Set the network
 
-Log in (`ssh <user>@natlab.local`) and pick a preset:
+Log in (`ssh <user>@<host>.local`) and pick a preset:
 
 | Preset | IPv4 | IPv6 | NAT64 |
 |---|---|---|---|
@@ -122,19 +122,19 @@ The lab gets native IPv6 by acting as an NDP (Neighbor Discovery Protocol) proxy
 To update, copy the new script and run install again. Your settings, passphrase and mode are kept:
 
 ```
-scp ~/dev/natlab/pi/natlab <user>@natlab.local: && ssh -t <user>@natlab.local sudo ./natlab install
+scp ~/dev/natlab/pi/natlab <user>@<host>.local: && ssh -t <user>@<host>.local sudo ./natlab install
 ```
 
 To remove the lab, leaving its packages installed:
 
 ```
-ssh -t <user>@natlab.local sudo natlab clean
+ssh -t <user>@<host>.local sudo natlab clean
 ```
 
 To remove the lab and the packages install added:
 
 ```
-ssh -t <user>@natlab.local sudo natlab clean --purge
+ssh -t <user>@<host>.local sudo natlab clean --purge
 ```
 
 Clean does these things:
