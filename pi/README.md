@@ -91,7 +91,7 @@ The modes are:
   - `blocked`: the device keeps its address, but nothing is routed.
   - `none`: no DHCP. A device that already has a lease keeps it for up to 10 minutes; rejoin the network to drop it at once.
 - `--ipv6`
-  - `open`: native addresses from the home /64, with inbound allowed.
+  - `open`: native addresses from the home /64, with inbound allowed by the lab. The home router's IPv6 firewall still applies: if it blocks unsolicited inbound, the app reports IPv6 as direct out only, not open.
   - `firewalled`: native addresses, with only flows the device started allowed in.
   - `blocked`: the device keeps its address, but nothing is routed.
   - `none`: router advertisements stop, and the addresses are withdrawn.

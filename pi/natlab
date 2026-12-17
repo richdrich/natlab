@@ -527,7 +527,7 @@ expected() {
       if [[ $upstream == nat66 ]]; then
         echo "  IPv6: behind NAT66 (no native IPv6 on the uplink), not open"
       elif [[ $IPV6 == open ]]; then
-        echo "  IPv6: native, open (inbound UDP allowed)"
+        echo "  IPv6: native; the lab allows inbound, but the home router's IPv6 firewall still applies"
       else
         echo "  IPv6: native, behind a stateful firewall"
       fi
