@@ -1,6 +1,6 @@
 # Project guidelines
 
-The maintainers load a shared way of working for all Bingle repositories (issues, worktrees and the pull request flow) from their own Claude settings. This file holds what is specific to this repository. It wins where the two differ.
+The maintainers may load a shared way of working (issues, worktrees and the pull request flow) from their own Claude settings. This file holds what is specific to this repository. It wins where the two differ.
 
 ## Repository
 
