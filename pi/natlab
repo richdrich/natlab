@@ -10,8 +10,10 @@
 #
 # Usage:
 #   sudo ./natlab install [--country <CC>] [--ssid <name>] [--channel <n>] [--force]
-#   sudo natlab preset dual|v4only|v6only|nat64|symmetric
-#   sudo natlab mode [--ipv4 home|symmetric|blocked|none] [--ipv6 open|firewalled|blocked|none] [--nat64 on|off]
+#   sudo natlab preset dual|v4only|v6only|nat64|symmetric|aws-open|aws-restricted|aws-portrestricted|aws-symmetric
+#   sudo natlab mode [--uplink home|aws] [--ipv4 <mode>] [--ipv6 open|firewalled|blocked|none] [--nat64 on|off]
+#       --ipv4, uplink home: home|symmetric|blocked|none; uplink aws: fullcone|restricted|portrestricted|symmetric|blocked|none
+#   sudo natlab aws keys|attach --endpoint <ip:port> --peer <key> --v6-prefix <prefix/64> [--slot-ip <ip>]|detach|status
 #   sudo natlab impair --delay <ms> [--loss <percent>]   |   sudo natlab impair off
 #   natlab status
 #   sudo natlab selftest [--verbose]
@@ -59,6 +61,16 @@ V4_POOL_END=192.168.77.199
 # Policy routing for native IPv6: the routing table and rule priority the lab owns.
 LAB_TABLE=77
 LAB_RULE_PRIORITY=1077
+# The AWS entry node (aws/natlab_aws.yaml): a WireGuard tunnel, and a routing table and rule that
+# send the lab's traffic through it when the uplink is aws.
+WG_IF=wg0
+WG_MTU=1420
+WG_ADDR4=10.77.0.2
+WG_ADDR6=fd77:6e61:746c:77::2
+ENTRY_ADDR4=10.77.0.1
+ENTRY_ADDR6=fd77:6e61:746c:77::1
+AWS_TABLE=78
+AWS_RULE_PRIORITY=1078
 ULA_NET=fd77:6e61:746c::/64
 ULA_ADDR=fd77:6e61:746c::1
 NAT66_PREFIX=fd77:6e61:746c:1::/64
@@ -68,7 +80,7 @@ TAYGA_V4=192.168.255.1
 TAYGA_V6=fd77:6e61:746c:64::1
 
 REQUIRED_PKGS=(hostapd dnsmasq-base unbound radvd nftables iw rfkill python3)
-OPTIONAL_PKGS=(tayga qrencode tcpdump udhcpc)
+OPTIONAL_PKGS=(tayga qrencode tcpdump udhcpc wireguard-tools)
 
 die() { echo "natlab: $*" >&2; exit 1; }
 warn() { echo "natlab: warning: $*" >&2; }
@@ -85,9 +97,17 @@ load_conf() {
   [[ -f $CONF_DIR/natlab.conf ]] || die "not installed: run sudo ./natlab install"
   # shellcheck source=/dev/null
   source "$CONF_DIR/natlab.conf"
+  UPLINK=home
   # shellcheck source=/dev/null
   source "$CONF_DIR/mode.env"
+  AWS_ENDPOINT="" AWS_PEER_KEY="" AWS_V6_PREFIX="" AWS_SLOT_IP=""
+  if [[ -f $CONF_DIR/aws.conf ]]; then
+    # shellcheck source=/dev/null
+    source "$CONF_DIR/aws.conf"
+  fi
 }
+
+aws_attached() { [[ -n ${AWS_PEER_KEY:-} ]]; }
 
 write_conf() {
   {
@@ -104,6 +124,7 @@ write_conf() {
 
 write_mode() {
   {
+    printf 'UPLINK=%q\n' "${UPLINK:-home}"
     printf 'IPV4=%q\n' "$IPV4"
     printf 'IPV6=%q\n' "$IPV6"
     printf 'NAT64=%q\n' "$NAT64"
@@ -135,9 +156,14 @@ if n.prefixlen > 64:
 print(n if n.prefixlen == 64 else "")' "$addr"
 }
 
-# Sets V6_UPSTREAM_IN_USE (ndp-proxy or nat66) and V6_PREFIX.
+# Sets V6_UPSTREAM_IN_USE (aws, ndp-proxy or nat66) and V6_PREFIX.
 resolve_v6_upstream() {
   local wait_secs=${1:-0} prefix=""
+  if [[ $UPLINK == aws ]]; then
+    V6_UPSTREAM_IN_USE=aws
+    V6_PREFIX=$AWS_V6_PREFIX
+    return 0
+  fi
   V6_UPSTREAM_IN_USE=nat66
   V6_PREFIX=$NAT66_PREFIX
   [[ $IPV6_UPSTREAM == nat66 ]] && return 0
@@ -189,6 +215,9 @@ dhcp-option=option:router,$V4_ADDR
 dhcp-option=option:dns-server,$V4_ADDR
 dhcp-leasefile=$STATE_DIR/dnsmasq.leases
 EOF
+  # Through the AWS tunnel, devices should send packets small enough for it.
+  [[ $UPLINK == aws ]] && echo "dhcp-option=option:mtu,$WG_MTU"
+  return 0
 }
 
 gen_unbound() {
@@ -222,6 +251,7 @@ interface $LAB_IF {
     MinRtrAdvInterval 3;
     MaxRtrAdvInterval 10;
     AdvDefaultLifetime 30;
+    AdvLinkMTU $([[ $UPLINK == aws ]] && echo "$WG_MTU" || echo 0);
     prefix $V6_PREFIX {
         # Off-link: clients send everything through the Pi, including other home addresses.
         AdvOnLink off;
@@ -233,7 +263,7 @@ interface $LAB_IF {
 EOF
   # With native addresses, devices also get a lab ULA, so they reach the lab's DNS server (on that
   # ULA) from an address the Pi routes to the lab side, before the NDP proxy has found them.
-  if [[ $V6_UPSTREAM_IN_USE == ndp-proxy ]]; then
+  if [[ $V6_UPSTREAM_IN_USE == ndp-proxy || $V6_UPSTREAM_IN_USE == aws ]]; then
     cat <<EOF
     prefix $ULA_NET {
         AdvOnLink on;
@@ -371,7 +401,7 @@ gen_nft() {
       from_lab+="        meta nfproto ipv4 counter drop"$'\n'
       to_lab+="        meta nfproto ipv4 counter drop"$'\n'
       ;;
-    symmetric) masq_opt=" fully-random" ;;
+    symmetric) [[ $UPLINK == home ]] && masq_opt=" fully-random" ;;
   esac
   case $IPV6 in
     blocked | none)
@@ -383,6 +413,8 @@ gen_nft() {
   from_lab+="        meta nfproto ipv4 counter accept"$'\n'
   to_lab+="        ct state established,related meta nfproto ipv4 counter accept"$'\n'
   to_lab+="        ct state established,related meta nfproto ipv6 counter accept"$'\n'
+  # Through the AWS tunnel, the entry node's NAT has already decided what may come in.
+  [[ $UPLINK == aws ]] && to_lab+="        iifname \"$WG_IF\" meta nfproto ipv4 counter accept"$'\n'
   to_lab+="        meta nfproto ipv4 counter drop"$'\n'
   if [[ $IPV6 == firewalled ]]; then
     to_lab+="        meta nfproto ipv6 counter drop"$'\n'
@@ -398,6 +430,7 @@ delete table inet natlab
 table inet natlab {
     chain forward {
         type filter hook forward priority filter; policy accept;
+        oifname "$WG_IF" tcp flags syn tcp option maxseg size set rt mtu
         iifname "$LAB_IF" jump from_lab
         oifname "$LAB_IF" jump to_lab
     }
@@ -436,6 +469,73 @@ clear_lab_rules() {
   ip -6 route flush table "$LAB_TABLE" 2>/dev/null || true
 }
 
+clear_aws_rules() {
+  while ip rule del priority "$AWS_RULE_PRIORITY" 2>/dev/null; do :; done
+  while ip -6 rule del priority "$AWS_RULE_PRIORITY" 2>/dev/null; do :; done
+  ip route flush table "$AWS_TABLE" 2>/dev/null || true
+  ip -6 route flush table "$AWS_TABLE" 2>/dev/null || true
+}
+
+# The WireGuard tunnel to the AWS entry node. It carries the lab's traffic only when the uplink is
+# aws; while attached it stays up either way, so switching uplink is quick.
+aws_tunnel_up() {
+  [[ -s $CONF_DIR/wg.key ]] || die "no WireGuard key: run sudo natlab aws keys"
+  have wg || die "wireguard-tools is not installed: run install again"
+  if ! ip link show dev "$WG_IF" >/dev/null 2>&1; then
+    ip link add dev "$WG_IF" type wireguard
+  fi
+  wg set "$WG_IF" private-key "$CONF_DIR/wg.key" peer "$AWS_PEER_KEY" endpoint "$AWS_ENDPOINT" allowed-ips 0.0.0.0/0,::/0 persistent-keepalive 25
+  ip link set dev "$WG_IF" mtu "$WG_MTU" up
+  ip addr replace "$WG_ADDR4/30" dev "$WG_IF"
+  ip -6 addr replace "$WG_ADDR6/64" dev "$WG_IF" nodad
+}
+
+aws_handshake() {
+  local t
+  t=$(wg show "$WG_IF" latest-handshakes 2>/dev/null | awk '{print $2; exit}' || true)
+  if [[ -z $t ]]; then
+    echo "unknown (needs sudo)"
+  elif [[ $t == 0 ]]; then
+    echo "never"
+  else
+    echo "$(($(date +%s) - t)) s ago"
+  fi
+}
+
+aws_tunnel_down() {
+  clear_aws_rules
+  ip link del dev "$WG_IF" 2>/dev/null || true
+}
+
+# Runs an allowed command (mode --ipv4 <type>, or status) on the entry node, over SSH in the tunnel.
+entry_ssh() {
+  ssh -i "$CONF_DIR/entry_ssh" -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$CONF_DIR/entry_known_hosts" "natlab@$ENTRY_ADDR4" "$@"
+}
+
+# The entry node's NAT type for an aws IPv4 mode; blocked and none are the Pi's, and keep it as is.
+entry_nat_type() {
+  case $1 in
+    fullcone | restricted | portrestricted | symmetric) echo "$1" ;;
+    *) echo "" ;;
+  esac
+}
+
+apply_entry_mode() {
+  local want
+  want=$(entry_nat_type "$IPV4")
+  [[ -n $want ]] || return 0
+  [[ $(cat "$RUN_DIR/entry_mode" 2>/dev/null || true) == "$want" ]] && return 0
+  local i
+  for ((i = 0; i < 4; i++)); do
+    if entry_ssh "mode --ipv4 $want" >/dev/null 2>&1; then
+      echo "$want" >"$RUN_DIR/entry_mode"
+      return 0
+    fi
+    sleep 3
+  done
+  warn "could not set the entry node's NAT type to $want (is the tunnel up? sudo natlab aws status)"
+}
+
 link_up() { [[ $(ip -o link show dev "$1" 2>/dev/null || true) == *LOWER_UP* ]]; }
 
 wait_link_up() {
@@ -465,6 +565,11 @@ cmd_apply() {
   local wait_secs=0
   [[ ${1:-} == --wait ]] && wait_secs=60
   load_conf
+  if [[ $UPLINK == aws ]] && ! aws_attached; then
+    warn "the uplink is aws but no entry node is attached: using the home uplink"
+    UPLINK=home
+    [[ -n $(entry_nat_type "$IPV4") && $IPV4 != symmetric ]] && IPV4=home
+  fi
   mkdir -p "$RUN_DIR" "$STATE_DIR/tayga"
   sysctl -q -e -p "$SYSCTL_CONF"
   ensure_bridge
@@ -486,7 +591,9 @@ cmd_apply() {
     for d in "$LAB_IF" "$WLAN_IF"; do ip -6 route del "$p" dev "$d" 2>/dev/null || true; done
   done
   clear_lab_rules
-  if [[ $V6_UPSTREAM_IN_USE == nat66 ]]; then
+  clear_aws_rules
+  if [[ $V6_UPSTREAM_IN_USE == nat66 || $V6_UPSTREAM_IN_USE == aws ]]; then
+    # A prefix of the lab's own (NAT66, or the AWS lab /64): routed to the lab side directly.
     ip -6 route replace "$V6_PREFIX" dev "$LAB_IF" metric 50
   else
     # The home /64 is on the uplink too, so it can't simply be routed to the lab side: the Pi
@@ -502,6 +609,19 @@ cmd_apply() {
   fi
   echo "$V6_PREFIX" >"$RUN_DIR/prefix"
   echo "$V6_UPSTREAM_IN_USE" >"$RUN_DIR/upstream"
+
+  if aws_attached; then
+    aws_tunnel_up
+  fi
+  if [[ $UPLINK == aws ]]; then
+    # Everything the lab sends, except to the Pi itself (the local table comes first), goes
+    # through the tunnel; the Pi doesn't NAT it, the entry node does.
+    ip route replace default via "$ENTRY_ADDR4" dev "$WG_IF" table "$AWS_TABLE"
+    ip -6 route replace default via "$ENTRY_ADDR6" dev "$WG_IF" table "$AWS_TABLE"
+    ip rule add priority "$AWS_RULE_PRIORITY" iif "$LAB_IF" lookup "$AWS_TABLE"
+    ip -6 rule add priority "$AWS_RULE_PRIORITY" iif "$LAB_IF" lookup "$AWS_TABLE"
+    apply_entry_mode
+  fi
 
   local rules
   rules=$(gen_nft)
@@ -575,28 +695,56 @@ check_choice() {
 cmd_mode() {
   need_root
   load_conf
+  local ipv4_given=""
   while [[ $# -gt 0 ]]; do
     case $1 in
-      --ipv4) check_choice ipv4 "${2:-}" home symmetric blocked none; IPV4=$2; shift 2 ;;
+      --uplink) check_choice uplink "${2:-}" home aws; UPLINK=$2; shift 2 ;;
+      --ipv4) ipv4_given=${2:-}; shift 2 ;;
       --ipv6) check_choice ipv6 "${2:-}" open firewalled blocked none; IPV6=$2; shift 2 ;;
       --nat64) check_choice nat64 "${2:-}" on off; NAT64=$2; shift 2 ;;
       *) usage 1 ;;
     esac
   done
+  if [[ $UPLINK == aws ]]; then
+    aws_attached || die "no AWS entry node is attached: see aws/natlab_aws.sh up"
+    # Switching uplink: carry a NAT mode over to its nearest equivalent.
+    [[ $IPV4 == home ]] && IPV4=fullcone
+  else
+    [[ $IPV4 == fullcone || $IPV4 == restricted || $IPV4 == portrestricted ]] && IPV4=home
+  fi
+  if [[ -n $ipv4_given ]]; then
+    if [[ $UPLINK == aws ]]; then
+      check_choice ipv4 "$ipv4_given" fullcone restricted portrestricted symmetric blocked none
+    else
+      check_choice ipv4 "$ipv4_given" home symmetric blocked none
+    fi
+    IPV4=$ipv4_given
+  fi
   write_mode
   cmd_apply
   cmd_status
 }
 
 preset_values() {
+  UPLINK=home
   case $1 in
     dual) IPV4=home IPV6=open NAT64=off ;;
     v4only) IPV4=home IPV6=none NAT64=off ;;
     v6only) IPV4=none IPV6=open NAT64=off ;;
     nat64) IPV4=none IPV6=open NAT64=on ;;
     symmetric) IPV4=symmetric IPV6=none NAT64=off ;;
-    *) die "presets: dual v4only v6only nat64 symmetric" ;;
+    # Through the AWS entry node: a public IPv4 address behind the given NAT type, and a public
+    # IPv6 /64 that no home router filters.
+    aws-open) UPLINK=aws IPV4=fullcone IPV6=open NAT64=off ;;
+    aws-restricted) UPLINK=aws IPV4=restricted IPV6=firewalled NAT64=off ;;
+    aws-portrestricted) UPLINK=aws IPV4=portrestricted IPV6=firewalled NAT64=off ;;
+    aws-symmetric) UPLINK=aws IPV4=symmetric IPV6=firewalled NAT64=off ;;
+    *) die "presets: dual v4only v6only nat64 symmetric aws-open aws-restricted aws-portrestricted aws-symmetric" ;;
   esac
+  if [[ $UPLINK == aws ]] && ! aws_attached; then
+    die "preset $1 needs an AWS entry node: see aws/natlab_aws.sh up"
+  fi
+  return 0
 }
 
 cmd_preset() {
@@ -633,7 +781,10 @@ cmd_impair() {
 expected() {
   case $IPV4 in
     home) echo "  IPv4: behind the Pi's NAT and the home NAT: port-restricted cone, or stricter if the home NAT is" ;;
-    symmetric) echo "  IPv4: symmetric NAT" ;;
+    symmetric) echo "  IPv4: symmetric NAT$([[ $UPLINK == aws ]] && echo ", public address $AWS_SLOT_IP")" ;;
+    fullcone) echo "  IPv4: full cone NAT, public address $AWS_SLOT_IP (AWS entry node)" ;;
+    restricted) echo "  IPv4: restricted cone NAT, public address $AWS_SLOT_IP (AWS entry node)" ;;
+    portrestricted) echo "  IPv4: port-restricted cone NAT, public address $AWS_SLOT_IP (AWS entry node)" ;;
     blocked) echo "  IPv4: an address, but no route (no connection)" ;;
     none) echo "  IPv4: none (no DHCP; a device that already has a lease keeps it until it expires, 10 minutes)" ;;
   esac
@@ -643,6 +794,12 @@ expected() {
     open | firewalled)
       if [[ $upstream == nat66 ]]; then
         echo "  IPv6: behind NAT66 (no native IPv6 on the uplink), not open"
+      elif [[ $upstream == aws ]]; then
+        if [[ $IPV6 == open ]]; then
+          echo "  IPv6: native from the AWS lab /64, open: no firewall anywhere on the path"
+        else
+          echo "  IPv6: native from the AWS lab /64, behind the lab's stateful firewall"
+        fi
       elif [[ $IPV6 == open ]]; then
         echo "  IPv6: native; the lab allows inbound, but the home router's IPv6 firewall still applies"
       else
@@ -662,7 +819,10 @@ expected() {
 cmd_status() {
   load_conf
   echo "Wi-Fi: $SSID on $WLAN_IF, bridged to $LAB_IF (uplink $LAN_IF)"
-  echo "Mode: ipv4=$IPV4 ipv6=$IPV6 nat64=$NAT64"
+  echo "Mode: uplink=$UPLINK ipv4=$IPV4 ipv6=$IPV6 nat64=$NAT64"
+  if aws_attached; then
+    echo "AWS entry node: $AWS_ENDPOINT, slot $AWS_SLOT_IP, lab /64 $AWS_V6_PREFIX, last handshake $(aws_handshake)"
+  fi
   echo "IPv6 upstream: $(cat "$RUN_DIR/upstream" 2>/dev/null || echo unknown), prefix $(cat "$RUN_DIR/prefix" 2>/dev/null || echo none)"
   echo "Expected:"
   expected
@@ -698,6 +858,11 @@ cmd_diag() {
   echo "=== IPv6 rules and lab table"
   ip -6 rule
   ip -6 route show table "$LAB_TABLE"
+  echo "=== AWS uplink (table $AWS_TABLE) and tunnel"
+  ip rule | grep "lookup $AWS_TABLE" || echo "(no IPv4 rule)"
+  ip route show table "$AWS_TABLE"
+  ip -6 route show table "$AWS_TABLE"
+  wg show "$WG_IF" 2>/dev/null | grep -v 'private key' || echo "(no tunnel)"
   echo "=== IPv6 neighbours on $LAB_IF"
   ip -6 neigh show dev "$LAB_IF"
   echo "=== DHCP leases"
@@ -786,6 +951,7 @@ import random
 import socket
 import struct
 import sys
+import time
 
 STUN_SERVERS = [("stun.l.google.com", 19302), ("stun.cloudflare.com", 3478)]
 
@@ -874,6 +1040,27 @@ def main():
                 print(mapped[0], mapped[1])
                 results += 1
         return 0 if results == len(STUN_SERVERS) else 1
+    if sys.argv[1] == "inbound4":
+        # inbound4 <dns server> <port> <seconds>: from a fixed port, open a mapping with one STUN
+        # request (printing the mapped address), then wait for an unsolicited "natlab-probe".
+        port, wait = int(sys.argv[3]), float(sys.argv[4])
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("", port))
+        sock.settimeout(3)
+        host, stun_port = STUN_SERVERS[0]
+        mapped = stun(sock, (dns(sys.argv[2], host, "A")[0], stun_port))
+        print("mapped", mapped[0], mapped[1], flush=True)
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            sock.settimeout(max(0.1, deadline - time.monotonic()))
+            try:
+                data, peer = sock.recvfrom(2048)
+            except socket.timeout:
+                break
+            if data == b"natlab-probe":
+                print("received from", peer[0])
+                return 0
+        return 1
     return 2
 
 
@@ -913,7 +1100,7 @@ selftest_restore() {
 
 # Switches the lab to a mode, quietly.
 selftest_mode() {
-  IPV4=$1 IPV6=$2 NAT64=$3 IMPAIR_DELAY=${4:-} IMPAIR_LOSS=""
+  IPV4=$1 IPV6=$2 NAT64=$3 IMPAIR_DELAY=${4:-} IMPAIR_LOSS="" UPLINK=${5:-home}
   write_mode
   cmd_apply >/dev/null
 }
@@ -1019,6 +1206,33 @@ stun_ports() {
   [[ $(wc -l <<<"$out") -eq 2 && -n $out ]] || { echo 0; return; }
   awk '{print $2}' <<<"$out" | sort -u | wc -l
 }
+# The mapped IPv4 address from STUN through one socket, if both servers agree.
+stun4_mapped_addr() {
+  local out
+  out=$(helper stun 4 "$V4_ADDR" 2>/dev/null || true)
+  awk '{print $1}' <<<"$out" | sort -u | head -n 1
+}
+
+# inbound4_reaches_client <port>: the client opens a mapping from <port>; then the Pi sends to the
+# slot address and that port from its own home connection, so the packet arrives at the entry node
+# from an address the client has never sent to. A full cone lets it in; restricted cones don't.
+inbound4_reaches_client() {
+  local port=$1 pid out
+  nsx python3 -I "$RUN_DIR/selftest.py" inbound4 "$V4_ADDR" "$port" 12 >"$RUN_DIR/inbound4.out" 2>&1 &
+  pid=$!
+  sleep 4
+  python3 -I -c 'import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for _ in range(6):
+    s.sendto(b"natlab-probe", (sys.argv[1], int(sys.argv[2])))
+    time.sleep(0.5)' "$AWS_SLOT_IP" "$port"
+  local status=0
+  wait "$pid" || status=$?
+  out=$(cat "$RUN_DIR/inbound4.out")
+  echo "$out"
+  return "$status"
+}
+
 stun6_mapped_is_own() {
   local out
   out=$(helper stun 6 "$ULA_ADDR" 2>/dev/null || true)
@@ -1028,6 +1242,37 @@ gateway_rtt_ms() {
   local out
   out=$(nsx ping -4 -c 3 -W 2 -q "$V4_ADDR" 2>/dev/null || true)
   awk -F/ '/^rtt|^round-trip/ {printf "%d", $5}' <<<"$out"
+}
+
+# The AWS entry node's presets, checked through the tunnel.
+selftest_aws() {
+  local mapped ports
+  echo "aws-open (AWS entry node: full cone IPv4, open IPv6)"
+  selftest_mode fullcone open off "" aws
+  selftest_rejoin
+  result "$TEST_LEASE" "DHCPv4 lease"
+  expect 1 "IPv4 reaches the internet through the tunnel" ping4
+  result "$([[ -n $TEST_V6_ADDR && $TEST_V6_ADDR == "${AWS_V6_PREFIX%%::*}":* ]] && echo 1 || echo 0)" "IPv6 address from the AWS lab /64 ($TEST_V6_ADDR)"
+  expect 1 "IPv6 reaches the internet through the tunnel" ping6
+  mapped=$(stun4_mapped_addr)
+  result "$([[ $mapped == "$AWS_SLOT_IP" ]] && echo 1 || echo 0)" "IPv4 STUN: mapped to the slot address $AWS_SLOT_IP (${mapped:-none})"
+  ports=$(stun_ports 4 "$V4_ADDR")
+  result "$([[ $ports == 1 ]] && echo 1 || echo 0)" "IPv4 STUN: mapping independent of destination"
+  expect 1 "IPv6 STUN: mapped address is the client's own" stun6_mapped_is_own
+  expect 1 "full cone: unsolicited IPv4 from a new address reaches the client" inbound4_reaches_client 40001
+
+  echo "aws-restricted (restricted cone IPv4, firewalled IPv6)"
+  selftest_mode restricted firewalled off "" aws
+  selftest_rejoin
+  expect 1 "IPv4 reaches the internet through the tunnel" ping4
+  expect 0 "restricted cone: unsolicited IPv4 from a new address is dropped" inbound4_reaches_client 40002
+
+  echo "aws-symmetric (symmetric IPv4, firewalled IPv6)"
+  selftest_mode symmetric firewalled off "" aws
+  selftest_rejoin
+  expect 1 "IPv4 reaches the internet through the tunnel" ping4
+  ports=$(stun_ports 4 "$V4_ADDR")
+  result "$([[ $ports == 2 ]] && echo 1 || echo 0)" "IPv4 STUN: a new mapping per destination"
 }
 
 cmd_selftest() {
@@ -1114,8 +1359,14 @@ cmd_selftest() {
   rtt=$(gateway_rtt_ms)
   result "$([[ -n $rtt && $rtt -ge 300 ]] && echo 1 || echo 0)" "with impairment the gateway takes at least 300 ms (${rtt:-?} ms)"
 
-  echo "Not covered: inbound to the client (open or firewalled IPv6), which needs a peer outside the"
-  echo "home network, and anything a real Wi-Fi device does differently from a Linux client."
+  if aws_attached; then
+    selftest_aws
+  else
+    echo "aws-*: skipped (no AWS entry node attached)"
+  fi
+
+  echo "Not covered: inbound IPv6 from outside (the Pi routes the lab /64 itself, so it can't send"
+  echo "to it over the internet), and anything a real Wi-Fi device does differently from a Linux client."
   selftest_restore
   trap - EXIT
   echo "selftest: $SELFTEST_PASSES passed, $SELFTEST_FAILS failed"
@@ -1189,6 +1440,81 @@ cmd_client() {
   esac
 }
 
+# --- aws ---------------------------------------------------------------------------------------------
+#
+# The Pi's end of the AWS entry node (aws/natlab_aws.yaml). aws/natlab_aws.sh, run on a computer
+# with AWS credentials, drives these: it reads `aws keys`, gives the entry node the Pi's keys, and
+# then runs `aws attach` with the entry node's details.
+
+cmd_aws() {
+  need_root
+  load_conf
+  local sub=${1:-}
+  [[ $# -gt 0 ]] && shift
+  case $sub in
+    keys)
+      if [[ ! -s $CONF_DIR/wg.key ]]; then
+        have wg || die "wireguard-tools is not installed: run install again"
+        (umask 077 && wg genkey >"$CONF_DIR/wg.key")
+      fi
+      if [[ ! -s $CONF_DIR/entry_ssh ]]; then
+        ssh-keygen -q -t ed25519 -N '' -C natlab-pi -f "$CONF_DIR/entry_ssh"
+      fi
+      echo "WG $(wg pubkey <"$CONF_DIR/wg.key")"
+      echo "SSH $(cat "$CONF_DIR/entry_ssh.pub")"
+      ;;
+    attach)
+      local endpoint="" peer="" prefix="" slot=""
+      while [[ $# -gt 0 ]]; do
+        case $1 in
+          --endpoint) endpoint=${2:-}; shift 2 ;;
+          --peer) peer=${2:-}; shift 2 ;;
+          --v6-prefix) prefix=${2:-}; shift 2 ;;
+          --slot-ip) slot=${2:-}; shift 2 ;;
+          *) usage 1 ;;
+        esac
+      done
+      [[ $endpoint =~ ^[0-9.]+:[0-9]+$ ]] || die "--endpoint <IPv4>:<port> is required"
+      [[ $peer =~ ^[A-Za-z0-9+/]{42,43}=$ ]] || die "--peer <the entry node's WireGuard public key> is required"
+      [[ $prefix == *::/64 ]] || die "--v6-prefix <the lab /64> is required"
+      {
+        printf 'AWS_ENDPOINT=%q\n' "$endpoint"
+        printf 'AWS_PEER_KEY=%q\n' "$peer"
+        printf 'AWS_V6_PREFIX=%q\n' "$prefix"
+        printf 'AWS_SLOT_IP=%q\n' "$slot"
+      } >"$CONF_DIR/aws.conf"
+      rm -f "$CONF_DIR/entry_known_hosts" "$RUN_DIR/entry_mode"
+      load_conf
+      aws_tunnel_up
+      local i
+      for ((i = 0; i < 10; i++)); do
+        ping -c 1 -W 2 -q "$ENTRY_ADDR4" >/dev/null 2>&1 && break
+      done
+      ping -c 1 -W 2 -q "$ENTRY_ADDR4" >/dev/null 2>&1 || die "the tunnel is configured, but the entry node doesn't answer through it"
+      entry_ssh status
+      echo "attached: use the aws-* presets, or natlab mode --uplink aws"
+      ;;
+    detach)
+      if [[ $UPLINK == aws ]]; then
+        UPLINK=home
+        IPV4=home
+        write_mode
+      fi
+      rm -f "$CONF_DIR/aws.conf" "$CONF_DIR/entry_known_hosts" "$RUN_DIR/entry_mode"
+      aws_tunnel_down
+      cmd_apply >/dev/null
+      echo "detached; the uplink is home"
+      ;;
+    status)
+      aws_attached || die "no AWS entry node is attached"
+      echo "endpoint $AWS_ENDPOINT, slot $AWS_SLOT_IP, lab /64 $AWS_V6_PREFIX"
+      echo "last handshake $(aws_handshake)"
+      entry_ssh status
+      ;;
+    *) usage 1 ;;
+  esac
+}
+
 cmd_wifi() {
   need_root
   load_conf
@@ -1206,6 +1532,7 @@ missing_effect() {
     tayga) echo "NAT64 will not work" ;;
     tcpdump) echo "no natlab capture" ;;
     udhcpc) echo "no natlab selftest" ;;
+    wireguard-tools) echo "no AWS entry node" ;;
     *) echo "no Wi-Fi QR code" ;;
   esac
 }
@@ -1437,6 +1764,7 @@ cmd_clean() {
   selftest_teardown
   nft delete table inet natlab 2>/dev/null || true
   clear_lab_rules
+  aws_tunnel_down
   ip link del "$LAB_IF" 2>/dev/null || true
   ip addr flush dev "$WLAN_IF" scope global 2>/dev/null || true
   sysctl -q -w "net.ipv6.conf.$LAN_IF.proxy_ndp=0" || true
@@ -1479,6 +1807,7 @@ main() {
     status) cmd_status ;;
     selftest) cmd_selftest "$@" ;;
     client) cmd_client "$@" ;;
+    aws) cmd_aws "$@" ;;
     diag) cmd_diag ;;
     capture) cmd_capture "$@" ;;
     wifi) cmd_wifi ;;

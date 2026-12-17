@@ -1,0 +1,285 @@
+#!/usr/bin/env bash
+# aws/natlab-entry
+#
+# Purpose: the natlab entry node's agent, on the EC2 instance from aws/natlab_aws.yaml. It ends the
+# WireGuard tunnel from the natlab Pi, routes the lab's IPv4 network and IPv6 /64 through it, and
+# puts lab devices' IPv4 behind the slot address with the NAT type the Pi asks for. aws/natlab_aws.sh
+# installs and configures it through SSM Run Command; the Pi sets the NAT type over SSH inside the
+# tunnel, as user natlab, whose key may run only `remote`.
+#
+# Usage (as root, on the instance):
+#   natlab-entry setup --slot-ip <secondary private IPv4> --lab-v6 <lab /64>   prints the WireGuard public key
+#   natlab-entry peer --wg-key <Pi's WireGuard public key> --ssh-key <Pi's SSH public key line>
+#   natlab-entry mode --ipv4 fullcone|restricted|portrestricted|symmetric
+#   natlab-entry apply
+#   natlab-entry status
+# As user natlab, from the Pi's SSH key: natlab-entry remote (reads SSH_ORIGINAL_COMMAND: mode or status)
+#
+# NAT types, for lab IPv4 leaving through the slot address (AWS maps its Elastic IP 1:1):
+#   fullcone        the source port is kept, and anyone may send to it (a dynamic map, port -> device)
+#   restricted      as fullcone, but only from addresses the device has sent to
+#   portrestricted  as fullcone, but only from address and port pairs the device has sent to
+#   symmetric       a random port per destination; only replies come in
+# IPv6 is routed, not translated; the Pi applies the open or firewalled behaviour.
+
+set -Eeuo pipefail
+trap 'echo "natlab-entry: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
+
+CONF_DIR=/etc/natlab-entry
+BIN=/usr/local/sbin/natlab-entry
+WG_IF=wg0
+WG_PORT=51820
+WG_ADDR4=10.77.0.1
+WG_ADDR6=fd77:6e61:746c:77::1
+PI_WG_ADDR4=10.77.0.2
+PI_WG_ADDR6=fd77:6e61:746c:77::2
+LAB_V4=192.168.77.0/24
+REMOTE_USER=natlab
+
+die() { echo "natlab-entry: $*" >&2; exit 1; }
+need_root() { [[ $EUID -eq 0 ]] || die "run this as root"; }
+
+usage() {
+  sed -n '/^# Usage/,/^# NAT types/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'
+  exit "${1:-0}"
+}
+
+load_conf() {
+  [[ -f $CONF_DIR/entry.conf ]] || die "not set up: run natlab-entry setup"
+  UPLINK_IF="" SLOT_IP="" SLOT_PREFIX_LEN="" LAB_V6="" GW6=""
+  # shellcheck source=/dev/null
+  source "$CONF_DIR/entry.conf"
+}
+
+uplink_if() { ip -o -4 route show default | awk '{print $5; exit}'; }
+
+cmd_setup() {
+  need_root
+  local slot="" lab6=""
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --slot-ip) slot=${2:-}; shift 2 ;;
+      --lab-v6) lab6=${2:-}; shift 2 ;;
+      *) usage 1 ;;
+    esac
+  done
+  [[ $slot =~ ^[0-9.]+$ ]] || die "--slot-ip <secondary private IPv4> is required"
+  [[ $lab6 == *::/64 ]] || die "--lab-v6 <lab /64> is required"
+  command -v wg >/dev/null || die "wireguard-tools is not installed yet (user data still running?)"
+  command -v nft >/dev/null || die "nftables is not installed yet"
+
+  mkdir -p "$CONF_DIR"
+  local up gw6 prefix_len
+  up=$(uplink_if)
+  [[ -n $up ]] || die "no IPv4 default route"
+  prefix_len=$(ip -o -4 addr show dev "$up" scope global | awk '{print $4; exit}' | cut -d/ -f2)
+  # Forwarding makes the kernel ignore router advertisements, so pin the IPv6 default route.
+  gw6=$(ip -6 route show default dev "$up" | awk '/via/ {print $3; exit}')
+  [[ -n $gw6 ]] || die "no IPv6 default route on $up"
+  {
+    printf 'UPLINK_IF=%q\n' "$up"
+    printf 'SLOT_IP=%q\n' "$slot"
+    printf 'SLOT_PREFIX_LEN=%q\n' "${prefix_len:-24}"
+    printf 'LAB_V6=%q\n' "$lab6"
+    printf 'GW6=%q\n' "$gw6"
+  } >"$CONF_DIR/entry.conf"
+  [[ -f $CONF_DIR/mode ]] || echo fullcone >"$CONF_DIR/mode"
+  if [[ ! -s $CONF_DIR/wg.key ]]; then
+    (umask 077 && wg genkey >"$CONF_DIR/wg.key")
+  fi
+
+  local self
+  self=$(readlink -f "${BASH_SOURCE[0]}")
+  [[ $self == "$BIN" ]] || install -m 0755 "$self" "$BIN"
+
+  cat >/etc/systemd/system/natlab-entry.service <<EOF
+[Unit]
+Description=natlab entry node: WireGuard tunnel and lab NAT
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$BIN apply
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable natlab-entry >/dev/null 2>&1
+
+  if ! id "$REMOTE_USER" >/dev/null 2>&1; then
+    useradd --system --create-home --shell /bin/bash "$REMOTE_USER"
+  fi
+  printf '%s ALL=(root) NOPASSWD: %s mode --ipv4 *, %s status\n' "$REMOTE_USER" "$BIN" "$BIN" >/etc/sudoers.d/natlab-entry
+  chmod 0440 /etc/sudoers.d/natlab-entry
+  visudo -cq -f /etc/sudoers.d/natlab-entry
+
+  wg pubkey <"$CONF_DIR/wg.key"
+}
+
+cmd_peer() {
+  need_root
+  load_conf
+  local wgkey="" sshkey=""
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --wg-key) wgkey=${2:-}; shift 2 ;;
+      --ssh-key) sshkey=${2:-}; shift 2 ;;
+      *) usage 1 ;;
+    esac
+  done
+  [[ $wgkey =~ ^[A-Za-z0-9+/]{42,43}=$ ]] || die "--wg-key <WireGuard public key> is required"
+  [[ $sshkey == ssh-* ]] || die "--ssh-key <SSH public key line> is required"
+  echo "$wgkey" >"$CONF_DIR/pi.pub"
+  local home
+  home=$(getent passwd "$REMOTE_USER" | cut -d: -f6)
+  install -d -m 0700 -o "$REMOTE_USER" -g "$REMOTE_USER" "$home/.ssh"
+  printf 'restrict,command="%s remote" %s\n' "$BIN" "$sshkey" >"$home/.ssh/authorized_keys"
+  chown "$REMOTE_USER:$REMOTE_USER" "$home/.ssh/authorized_keys"
+  chmod 0600 "$home/.ssh/authorized_keys"
+  cmd_apply
+}
+
+gen_nft() {
+  local mode=$1 cone=1
+  [[ $mode == symmetric ]] && cone=0
+  local pre="" fwd_out="" fwd_in="" snat_opt=""
+  if [[ $cone == 1 ]]; then
+    pre="        iifname \"$UPLINK_IF\" ip daddr $SLOT_IP meta l4proto { tcp, udp } dnat to th dport map @cone"
+    fwd_out+="        iifname \"$WG_IF\" oifname \"$UPLINK_IF\" ip saddr $LAB_V4 meta l4proto { tcp, udp } update @cone { th sport : ip saddr }"$'\n'
+  else
+    snat_opt=" fully-random"
+  fi
+  case $mode in
+    fullcone)
+      fwd_in="        iifname \"$UPLINK_IF\" oifname \"$WG_IF\" ip daddr $LAB_V4 ct status dnat counter accept"
+      ;;
+    restricted)
+      fwd_out+="        iifname \"$WG_IF\" oifname \"$UPLINK_IF\" ip saddr $LAB_V4 update @sent_to { ip saddr . ip daddr }"$'\n'
+      fwd_in="        iifname \"$UPLINK_IF\" oifname \"$WG_IF\" ip daddr $LAB_V4 ct status dnat ip daddr . ip saddr @sent_to counter accept"
+      ;;
+    portrestricted)
+      fwd_out+="        iifname \"$WG_IF\" oifname \"$UPLINK_IF\" ip saddr $LAB_V4 meta l4proto { tcp, udp } update @sent_to_port { ip saddr . ip daddr . th dport }"$'\n'
+      fwd_in="        iifname \"$UPLINK_IF\" oifname \"$WG_IF\" ip daddr $LAB_V4 ct status dnat meta l4proto { tcp, udp } ip daddr . ip saddr . th sport @sent_to_port counter accept"
+      ;;
+  esac
+  cat <<EOF
+table ip natlab_entry {
+}
+delete table ip natlab_entry
+table ip natlab_entry {
+    map cone {
+        type inet_service : ipv4_addr
+        flags dynamic,timeout
+        timeout 30m
+    }
+    set sent_to {
+        type ipv4_addr . ipv4_addr
+        flags dynamic,timeout
+        timeout 30m
+    }
+    set sent_to_port {
+        type ipv4_addr . ipv4_addr . inet_service
+        flags dynamic,timeout
+        timeout 30m
+    }
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+$pre
+    }
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        oifname "$WG_IF" tcp flags syn tcp option maxseg size set rt mtu
+        iifname "$WG_IF" tcp flags syn tcp option maxseg size set rt mtu
+${fwd_out}        iifname "$UPLINK_IF" oifname "$WG_IF" ip daddr $LAB_V4 ct state established,related counter accept
+$fwd_in
+        iifname "$UPLINK_IF" oifname "$WG_IF" ip daddr $LAB_V4 counter drop
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "$UPLINK_IF" ip saddr $LAB_V4 counter snat to $SLOT_IP$snat_opt
+    }
+}
+EOF
+}
+
+cmd_apply() {
+  need_root
+  load_conf
+  local mode
+  mode=$(cat "$CONF_DIR/mode")
+
+  sysctl -q -w "net.ipv6.conf.$UPLINK_IF.accept_ra=2" net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+  ip -6 route replace default via "$GW6" dev "$UPLINK_IF"
+  ip addr replace "$SLOT_IP/$SLOT_PREFIX_LEN" dev "$UPLINK_IF"
+
+  if ! ip link show dev "$WG_IF" >/dev/null 2>&1; then
+    ip link add dev "$WG_IF" type wireguard
+  fi
+  wg set "$WG_IF" listen-port "$WG_PORT" private-key "$CONF_DIR/wg.key"
+  if [[ -s $CONF_DIR/pi.pub ]]; then
+    wg set "$WG_IF" peer "$(cat "$CONF_DIR/pi.pub")" allowed-ips "$PI_WG_ADDR4/32,$PI_WG_ADDR6/128,$LAB_V4,$LAB_V6" persistent-keepalive 25
+  fi
+  ip link set dev "$WG_IF" mtu 1420 up
+  ip addr replace "$WG_ADDR4/30" dev "$WG_IF"
+  ip -6 addr replace "$WG_ADDR6/64" dev "$WG_IF" nodad
+  ip route replace "$LAB_V4" dev "$WG_IF"
+  ip -6 route replace "$LAB_V6" dev "$WG_IF"
+
+  gen_nft "$mode" >"$CONF_DIR/natlab_entry.nft"
+  nft -f "$CONF_DIR/natlab_entry.nft"
+}
+
+cmd_mode() {
+  need_root
+  load_conf
+  [[ ${1:-} == --ipv4 ]] || usage 1
+  case ${2:-} in
+    fullcone | restricted | portrestricted | symmetric) echo "$2" >"$CONF_DIR/mode" ;;
+    *) die "--ipv4 must be fullcone, restricted, portrestricted or symmetric" ;;
+  esac
+  cmd_apply
+  # Mappings and remembered destinations from the previous type no longer apply.
+  conntrack -F >/dev/null 2>&1 || true
+  echo "mode ipv4=$2"
+}
+
+cmd_status() {
+  need_root
+  load_conf
+  echo "mode ipv4=$(cat "$CONF_DIR/mode")"
+  echo "slot $SLOT_IP on $UPLINK_IF; lab IPv6 $LAB_V6"
+  wg show "$WG_IF" latest-handshakes | awk '{print "handshake " ($2 == 0 ? "never" : strftime("%F %T", $2))}'
+  nft list map ip natlab_entry cone 2>/dev/null | grep -c ' : ' | awk '{print "cone mappings " $1}'
+}
+
+# Run as user natlab from the Pi's key (authorized_keys forces it): only mode and status.
+cmd_remote() {
+  local cmd=${SSH_ORIGINAL_COMMAND:-}
+  if [[ $cmd =~ ^mode\ --ipv4\ (fullcone|restricted|portrestricted|symmetric)$ ]]; then
+    exec sudo -n "$BIN" mode --ipv4 "${BASH_REMATCH[1]}"
+  elif [[ $cmd == status ]]; then
+    exec sudo -n "$BIN" status
+  fi
+  die "not allowed: $cmd"
+}
+
+main() {
+  [[ $# -ge 1 ]] || usage 1
+  local cmd=$1
+  shift
+  case $cmd in
+    setup) cmd_setup "$@" ;;
+    peer) cmd_peer "$@" ;;
+    apply) cmd_apply ;;
+    mode) cmd_mode "$@" ;;
+    status) cmd_status ;;
+    remote) cmd_remote ;;
+    -h | --help | help) usage 0 ;;
+    *) usage 1 ;;
+  esac
+}
+
+main "$@"
