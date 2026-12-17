@@ -1,0 +1,796 @@
+#!/usr/bin/env bash
+# pi/natlab
+#
+# Purpose: turn a Raspberry Pi 4 running Raspberry Pi OS Lite (64-bit) into a Wi-Fi test router
+# whose IP configuration is a setting: IPv4 behind NAT or symmetric NAT, IPv6 open or firewalled,
+# IPv6 only with NAT64/DNS64, either family blocked mid-session, and latency or loss. The Pi's
+# Ethernet port is the uplink to the home router; its built-in Wi-Fi is the test network. See
+# pi/README.md for the setup steps and what each mode should look like from the app.
+#
+# Usage:
+#   sudo ./natlab install [--country <CC>] [--ssid <name>] [--channel <n>] [--force]
+#   sudo natlab preset dual|v4only|v6only|nat64|symmetric
+#   sudo natlab mode [--ipv4 home|symmetric|blocked|none] [--ipv6 open|firewalled|blocked|none] [--nat64 on|off]
+#   sudo natlab impair --delay <ms> [--loss <percent>]   |   sudo natlab impair off
+#   natlab status
+#   sudo natlab wifi
+#   sudo natlab apply [--wait]
+#   sudo natlab clean [--purge]
+#
+# Everything install creates is listed in this file and removed by clean: the systemd units
+# natlab-*.service, /etc/natlab, /var/lib/natlab, /run/natlab, one NetworkManager and one sysctl
+# drop-in, the nftables table "inet natlab", and /usr/local/sbin/natlab. clean --purge also removes
+# the packages install added. The distribution's own services for those packages are left disabled.
+
+set -euo pipefail
+
+CONF_DIR=/etc/natlab
+STATE_DIR=/var/lib/natlab
+RUN_DIR=/run/natlab
+BIN=/usr/local/sbin/natlab
+UNIT_DIR=/etc/systemd/system
+NM_CONF=/etc/NetworkManager/conf.d/90-natlab.conf
+SYSCTL_CONF=/etc/sysctl.d/90-natlab.conf
+UNITS=(natlab-apply natlab-hostapd natlab-dhcp natlab-dns natlab-radvd natlab-ndppd natlab-tayga)
+
+# Lab addressing. The ULA (unique local address) on the Wi-Fi side is the DNS server's IPv6
+# address; it is not advertised, so clients only get the global prefix (or the NAT66 prefix).
+V4_NET=192.168.77.0/24
+V4_ADDR=192.168.77.1
+V4_POOL_START=192.168.77.100
+V4_POOL_END=192.168.77.199
+ULA_ADDR=fd77:6e61:746c::1
+NAT66_PREFIX=fd77:6e61:746c:1::/64
+NAT64_PREFIX=64:ff9b::/96
+NAT64_POOL=192.168.255.0/24
+TAYGA_V4=192.168.255.1
+TAYGA_V6=fd77:6e61:746c:64::1
+
+REQUIRED_PKGS=(hostapd dnsmasq-base unbound radvd nftables iw rfkill python3)
+OPTIONAL_PKGS=(ndppd tayga qrencode)
+
+die() { echo "natlab: $*" >&2; exit 1; }
+warn() { echo "natlab: warning: $*" >&2; }
+need_root() { [[ $EUID -eq 0 ]] || die "run this with sudo"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+usage() {
+  sed -n '/^# Usage:/,/^#$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  exit "${1:-0}"
+}
+
+# Configuration: natlab.conf (no secrets, world-readable), passphrase (root only), mode.env.
+load_conf() {
+  [[ -f $CONF_DIR/natlab.conf ]] || die "not installed: run sudo ./natlab install"
+  # shellcheck source=/dev/null
+  source "$CONF_DIR/natlab.conf"
+  # shellcheck source=/dev/null
+  source "$CONF_DIR/mode.env"
+}
+
+write_conf() {
+  {
+    printf 'SSID=%q\n' "$SSID"
+    printf 'COUNTRY=%q\n' "$COUNTRY"
+    printf 'CHANNEL=%q\n' "$CHANNEL"
+    printf 'LAN_IF=%q\n' "$LAN_IF"
+    printf 'WLAN_IF=%q\n' "$WLAN_IF"
+    printf '# auto: native IPv6 through an NDP proxy for the home /64 when there is one, else NAT66\n'
+    printf 'IPV6_UPSTREAM=%q\n' "$IPV6_UPSTREAM"
+  } >"$CONF_DIR/natlab.conf"
+  chmod 0644 "$CONF_DIR/natlab.conf"
+}
+
+write_mode() {
+  {
+    printf 'IPV4=%q\n' "$IPV4"
+    printf 'IPV6=%q\n' "$IPV6"
+    printf 'NAT64=%q\n' "$NAT64"
+    printf 'IMPAIR_DELAY=%q\n' "$IMPAIR_DELAY"
+    printf 'IMPAIR_LOSS=%q\n' "$IMPAIR_LOSS"
+  } >"$CONF_DIR/mode.env"
+}
+
+# Writes the file only when its content differs; returns 0 when it changed.
+write_if_changed() {
+  local path=$1 content=$2 mode=${3:-0644}
+  if [[ -f $path ]] && [[ "$(cat "$path")" == "$content" ]]; then
+    return 1
+  fi
+  printf '%s\n' "$content" >"$path"
+  chmod "$mode" "$path"
+  return 0
+}
+
+# The home network's /64, from a stable global address on the uplink, or nothing.
+upstream_prefix() {
+  local addr
+  addr=$(ip -6 -o addr show dev "$LAN_IF" scope global 2>/dev/null | grep -v -e temporary -e deprecated | awk '{print $4}' | grep -v -i '^f[cd]' | head -n1 || true)
+  [[ -n $addr ]] || return 0
+  python3 -c 'import ipaddress, sys
+n = ipaddress.ip_interface(sys.argv[1]).network
+if n.prefixlen > 64:
+    n = n.supernet(new_prefix=64)
+print(n if n.prefixlen == 64 else "")' "$addr"
+}
+
+# Sets V6_UPSTREAM_IN_USE (ndp-proxy or nat66) and V6_PREFIX.
+resolve_v6_upstream() {
+  local wait_secs=${1:-0} prefix=""
+  V6_UPSTREAM_IN_USE=nat66
+  V6_PREFIX=$NAT66_PREFIX
+  [[ $IPV6_UPSTREAM == nat66 ]] && return 0
+  if ! have ndppd; then
+    [[ $IPV6_UPSTREAM == ndp-proxy ]] && warn "ndppd is not installed: falling back to NAT66"
+    return 0
+  fi
+  local i
+  for ((i = 0; i <= wait_secs; i += 2)); do
+    prefix=$(upstream_prefix)
+    [[ -n $prefix ]] && break
+    ((wait_secs > 0)) && sleep 2
+  done
+  if [[ -n $prefix ]]; then
+    V6_UPSTREAM_IN_USE=ndp-proxy
+    V6_PREFIX=$prefix
+  else
+    warn "no global IPv6 /64 on $LAN_IF: the lab's IPv6 is NAT66, not native"
+  fi
+}
+
+gen_hostapd() {
+  local pass
+  pass=$(cat "$CONF_DIR/passphrase")
+  cat <<EOF
+interface=$WLAN_IF
+driver=nl80211
+ssid=$SSID
+country_code=$COUNTRY
+ieee80211d=1
+hw_mode=g
+channel=$CHANNEL
+ieee80211n=1
+wmm_enabled=1
+auth_algs=1
+wpa=2
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+wpa_passphrase=$pass
+EOF
+}
+
+gen_dnsmasq() {
+  cat <<EOF
+# DHCPv4 only: DNS is Unbound, IPv6 router advertisements are radvd.
+port=0
+interface=$WLAN_IF
+bind-interfaces
+dhcp-authoritative
+dhcp-range=$V4_POOL_START,$V4_POOL_END,255.255.255.0,10m
+dhcp-option=option:router,$V4_ADDR
+dhcp-option=option:dns-server,$V4_ADDR
+dhcp-leasefile=$STATE_DIR/dnsmasq.leases
+EOF
+}
+
+gen_unbound() {
+  local modules="iterator"
+  [[ $NAT64 == on ]] && modules="dns64 iterator"
+  cat <<EOF
+server:
+    interface: $V4_ADDR
+    interface: $ULA_ADDR
+    ip-freebind: yes
+    access-control: $V4_NET allow
+    # Clients query from their global or NAT66 address, which can change with the home prefix.
+    access-control: ::/0 allow
+    do-ip4: yes
+    do-ip6: yes
+    chroot: ""
+    directory: "$CONF_DIR"
+    use-syslog: yes
+    module-config: "$modules"
+    dns64-prefix: $NAT64_PREFIX
+remote-control:
+    control-enable: no
+EOF
+}
+
+gen_radvd() {
+  local with_pref64=$1
+  cat <<EOF
+interface $WLAN_IF {
+    AdvSendAdvert on;
+    MinRtrAdvInterval 3;
+    MaxRtrAdvInterval 10;
+    AdvDefaultLifetime 30;
+    prefix $V6_PREFIX {
+        # Off-link: clients send everything through the Pi, including other home addresses.
+        AdvOnLink off;
+        AdvAutonomous on;
+        AdvValidLifetime 600;
+        AdvPreferredLifetime 300;
+        DeprecatePrefix on;
+    };
+    RDNSS $ULA_ADDR {
+        AdvRDNSSLifetime 20;
+    };
+EOF
+  if [[ $with_pref64 == 1 ]]; then
+    cat <<EOF
+    nat64prefix $NAT64_PREFIX {
+    };
+EOF
+  fi
+  echo "};"
+}
+
+gen_ndppd() {
+  cat <<EOF
+proxy $LAN_IF {
+    rule $V6_PREFIX {
+        iface $WLAN_IF
+    }
+}
+EOF
+}
+
+gen_tayga() {
+  cat <<EOF
+tun-device nat64
+ipv4-addr $TAYGA_V4
+ipv6-addr $TAYGA_V6
+prefix $NAT64_PREFIX
+dynamic-pool $NAT64_POOL
+data-dir $STATE_DIR/tayga
+EOF
+}
+
+gen_nft() {
+  local from_lab="" to_lab="" masq_opt=""
+  case $IPV4 in
+    blocked | none)
+      from_lab+="        meta nfproto ipv4 drop"$'\n'
+      to_lab+="        meta nfproto ipv4 drop"$'\n'
+      ;;
+    symmetric) masq_opt=" fully-random" ;;
+  esac
+  case $IPV6 in
+    blocked | none)
+      from_lab+="        meta nfproto ipv6 drop"$'\n'
+      to_lab+="        meta nfproto ipv6 drop"$'\n'
+      ;;
+  esac
+  [[ $NAT64 == on ]] || from_lab+="        ip6 daddr $NAT64_PREFIX drop"$'\n'
+  to_lab+="        ct state established,related accept"$'\n'
+  to_lab+="        meta nfproto ipv4 drop"$'\n'
+  if [[ $IPV6 == firewalled ]]; then
+    to_lab+="        meta nfproto ipv6 drop"$'\n'
+  fi
+  local nat66=""
+  if [[ $V6_UPSTREAM_IN_USE == nat66 ]]; then
+    nat66="        oifname \"$LAN_IF\" ip6 saddr $NAT66_PREFIX masquerade"
+  fi
+  cat <<EOF
+table inet natlab {
+}
+delete table inet natlab
+table inet natlab {
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        iifname "$WLAN_IF" jump from_lab
+        oifname "$WLAN_IF" jump to_lab
+    }
+    chain from_lab {
+${from_lab}        accept
+    }
+    chain to_lab {
+${to_lab}        accept
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "$LAN_IF" ip saddr $V4_NET masquerade$masq_opt
+        oifname "$LAN_IF" ip saddr $NAT64_POOL masquerade
+$nat66
+    }
+}
+EOF
+}
+
+# Starts, reloads, restarts or stops a unit to match what the mode wants.
+svc() {
+  local unit=$1 want=$2 changed=$3 how=${4:-restart}
+  if [[ $want == 1 ]]; then
+    if systemctl is-active --quiet "$unit"; then
+      if [[ $changed == 1 ]]; then systemctl "$how" "$unit"; fi
+    else
+      systemctl start "$unit"
+    fi
+  else
+    systemctl stop "$unit" 2>/dev/null || true
+  fi
+}
+
+link_up() { [[ $(ip -o link show dev "$1" 2>/dev/null || true) == *LOWER_UP* ]]; }
+
+wait_link_up() {
+  local i
+  for ((i = 0; i < 20; i++)); do
+    link_up "$WLAN_IF" && return 0
+    sleep 0.5
+  done
+  warn "$WLAN_IF did not come up; is the access point running? (journalctl -u natlab-hostapd)"
+}
+
+cmd_apply() {
+  need_root
+  local wait_secs=0
+  [[ ${1:-} == --wait ]] && wait_secs=60
+  load_conf
+  mkdir -p "$RUN_DIR" "$STATE_DIR/tayga"
+  sysctl -q -p "$SYSCTL_CONF"
+
+  local changed
+  changed=0
+  write_if_changed "$CONF_DIR/hostapd.conf" "$(gen_hostapd)" 0600 && changed=1
+  svc natlab-hostapd 1 "$changed"
+  wait_link_up
+  ip addr replace "$V4_ADDR/24" dev "$WLAN_IF"
+  ip -6 addr replace "$ULA_ADDR/64" dev "$WLAN_IF" nodad
+
+  resolve_v6_upstream "$wait_secs"
+  local prev_prefix=""
+  [[ -f $RUN_DIR/prefix ]] && prev_prefix=$(cat "$RUN_DIR/prefix")
+  if [[ -n $prev_prefix && $prev_prefix != "$V6_PREFIX" ]]; then
+    ip -6 route del "$prev_prefix" dev "$WLAN_IF" 2>/dev/null || true
+  fi
+  ip -6 route replace "$V6_PREFIX" dev "$WLAN_IF" metric 50
+  echo "$V6_PREFIX" >"$RUN_DIR/prefix"
+  echo "$V6_UPSTREAM_IN_USE" >"$RUN_DIR/upstream"
+
+  local rules
+  rules=$(gen_nft)
+  printf '%s\n' "$rules" >"$RUN_DIR/natlab.nft"
+  nft -f "$RUN_DIR/natlab.nft"
+
+  changed=0
+  write_if_changed "$CONF_DIR/dnsmasq.conf" "$(gen_dnsmasq)" && changed=1
+  svc natlab-dhcp "$([[ $IPV4 == none ]] && echo 0 || echo 1)" "$changed"
+
+  changed=0
+  write_if_changed "$CONF_DIR/unbound.conf" "$(gen_unbound)" && changed=1
+  if have unbound-checkconf; then
+    unbound-checkconf "$CONF_DIR/unbound.conf" >/dev/null || die "the generated unbound.conf is invalid"
+  fi
+  svc natlab-dns 1 "$changed" reload
+
+  local want_tayga=0
+  if [[ $NAT64 == on ]]; then
+    if have tayga; then want_tayga=1; else warn "tayga is not installed: NAT64 is off"; fi
+  fi
+  changed=0
+  write_if_changed "$CONF_DIR/tayga.conf" "$(gen_tayga)" && changed=1
+  svc natlab-tayga "$want_tayga" "$changed"
+
+  # PREF64 (RFC 8781) needs a recent radvd; without it, clients still find the prefix by DNS64.
+  local pref64=0 radvd_conf
+  if [[ $want_tayga == 1 ]]; then
+    pref64=1
+    radvd_conf=$(gen_radvd 1)
+    printf '%s\n' "$radvd_conf" >"$RUN_DIR/radvd-test.conf"
+    if ! radvd --configtest -C "$RUN_DIR/radvd-test.conf" >/dev/null 2>&1; then
+      pref64=0
+      warn "this radvd can't send PREF64; clients learn the NAT64 prefix from DNS64 instead"
+    fi
+  fi
+  changed=0
+  write_if_changed "$CONF_DIR/radvd.conf" "$(gen_radvd "$pref64")" && changed=1
+  svc natlab-radvd "$([[ $IPV6 == none ]] && echo 0 || echo 1)" "$changed" reload
+
+  local want_ndppd=0
+  [[ $V6_UPSTREAM_IN_USE == ndp-proxy && $IPV6 != none ]] && want_ndppd=1
+  changed=0
+  write_if_changed "$CONF_DIR/ndppd.conf" "$(gen_ndppd)" && changed=1
+  svc natlab-ndppd "$want_ndppd" "$changed"
+
+  apply_impair
+}
+
+apply_impair() {
+  if [[ -n $IMPAIR_DELAY || -n $IMPAIR_LOSS ]]; then
+    local args=()
+    [[ -n $IMPAIR_DELAY ]] && args+=(delay "${IMPAIR_DELAY}ms")
+    [[ -n $IMPAIR_LOSS ]] && args+=(loss "${IMPAIR_LOSS}%")
+    tc qdisc replace dev "$WLAN_IF" root netem "${args[@]}" || warn "tc netem failed: no impairment"
+  else
+    tc qdisc del dev "$WLAN_IF" root 2>/dev/null || true
+  fi
+}
+
+check_choice() {
+  local name=$1 value=$2
+  shift 2
+  local c
+  for c in "$@"; do [[ $value == "$c" ]] && return 0; done
+  die "--$name must be one of: $*"
+}
+
+cmd_mode() {
+  need_root
+  load_conf
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --ipv4) check_choice ipv4 "${2:-}" home symmetric blocked none; IPV4=$2; shift 2 ;;
+      --ipv6) check_choice ipv6 "${2:-}" open firewalled blocked none; IPV6=$2; shift 2 ;;
+      --nat64) check_choice nat64 "${2:-}" on off; NAT64=$2; shift 2 ;;
+      *) usage 1 ;;
+    esac
+  done
+  write_mode
+  cmd_apply
+  cmd_status
+}
+
+preset_values() {
+  case $1 in
+    dual) IPV4=home IPV6=open NAT64=off ;;
+    v4only) IPV4=home IPV6=none NAT64=off ;;
+    v6only) IPV4=none IPV6=open NAT64=off ;;
+    nat64) IPV4=none IPV6=open NAT64=on ;;
+    symmetric) IPV4=symmetric IPV6=none NAT64=off ;;
+    *) die "presets: dual v4only v6only nat64 symmetric" ;;
+  esac
+}
+
+cmd_preset() {
+  need_root
+  [[ $# -eq 1 ]] || usage 1
+  load_conf
+  preset_values "$1"
+  write_mode
+  cmd_apply
+  cmd_status
+}
+
+cmd_impair() {
+  need_root
+  load_conf
+  if [[ ${1:-} == off ]]; then
+    IMPAIR_DELAY="" IMPAIR_LOSS=""
+  else
+    IMPAIR_DELAY="" IMPAIR_LOSS=""
+    while [[ $# -gt 0 ]]; do
+      case $1 in
+        --delay) [[ ${2:-} =~ ^[0-9]+$ ]] || die "--delay takes milliseconds"; IMPAIR_DELAY=$2; shift 2 ;;
+        --loss) [[ ${2:-} =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--loss takes a percentage"; IMPAIR_LOSS=$2; shift 2 ;;
+        *) usage 1 ;;
+      esac
+    done
+    [[ -n $IMPAIR_DELAY || -n $IMPAIR_LOSS ]] || usage 1
+  fi
+  write_mode
+  apply_impair
+  cmd_status
+}
+
+expected() {
+  case $IPV4 in
+    home) echo "  IPv4: behind the Pi's NAT and the home NAT: port-restricted cone, or stricter if the home NAT is" ;;
+    symmetric) echo "  IPv4: symmetric NAT" ;;
+    blocked) echo "  IPv4: an address, but no route (no connection)" ;;
+    none) echo "  IPv4: none (no DHCP; a device that already has a lease keeps it until it expires, 10 minutes)" ;;
+  esac
+  local upstream
+  upstream=$(cat "$RUN_DIR/upstream" 2>/dev/null || echo unknown)
+  case $IPV6 in
+    open | firewalled)
+      if [[ $upstream == nat66 ]]; then
+        echo "  IPv6: behind NAT66 (no native IPv6 on the uplink), not open"
+      elif [[ $IPV6 == open ]]; then
+        echo "  IPv6: native, open (inbound UDP allowed)"
+      else
+        echo "  IPv6: native, behind a stateful firewall"
+      fi
+      ;;
+    blocked) echo "  IPv6: an address, but no route (no connection)" ;;
+    none) echo "  IPv6: none (no router advertisements; addresses are withdrawn)" ;;
+  esac
+  [[ $NAT64 == on ]] && echo "  NAT64: on, $NAT64_PREFIX, with DNS64"
+  if [[ -n $IMPAIR_DELAY || -n $IMPAIR_LOSS ]]; then
+    echo "  Impairment (towards the device): delay ${IMPAIR_DELAY:-0}ms, loss ${IMPAIR_LOSS:-0}%"
+  fi
+  return 0
+}
+
+cmd_status() {
+  load_conf
+  echo "Wi-Fi: $SSID on $WLAN_IF (uplink $LAN_IF)"
+  echo "Mode: ipv4=$IPV4 ipv6=$IPV6 nat64=$NAT64"
+  echo "IPv6 upstream: $(cat "$RUN_DIR/upstream" 2>/dev/null || echo unknown), prefix $(cat "$RUN_DIR/prefix" 2>/dev/null || echo none)"
+  echo "Expected:"
+  expected
+  echo "Services:"
+  local u
+  for u in "${UNITS[@]}"; do
+    printf '  %-16s %s\n' "$u" "$(systemctl is-active "$u" 2>/dev/null || true)"
+  done
+  echo "Devices:"
+  if [[ -f $STATE_DIR/dnsmasq.leases ]]; then
+    awk '{printf "  %s %s %s\n", $3, $2, $4}' "$STATE_DIR/dnsmasq.leases"
+  fi
+  ip -6 neigh show dev "$WLAN_IF" 2>/dev/null | grep -v -e FAILED -e '^fe80' | awk '{printf "  %s %s\n", $1, $3}' || true
+}
+
+cmd_wifi() {
+  need_root
+  load_conf
+  local pass
+  pass=$(cat "$CONF_DIR/passphrase")
+  echo "SSID: $SSID"
+  echo "Passphrase: $pass"
+  if have qrencode; then
+    qrencode -t ansiutf8 "WIFI:T:WPA;S:$SSID;P:$pass;;"
+  fi
+}
+
+missing_effect() {
+  case $1 in
+    ndppd) echo "IPv6 will be NAT66, not native" ;;
+    tayga) echo "NAT64 will not work" ;;
+    *) echo "no Wi-Fi QR code" ;;
+  esac
+}
+
+installed() { [[ $(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true) == "install ok installed" ]]; }
+
+write_units() {
+  local ip_bin
+  ip_bin=$(command -v ip)
+  write_if_changed "$UNIT_DIR/natlab-apply.service" "[Unit]
+Description=natlab: apply the lab network mode
+Wants=network-online.target
+After=network-online.target NetworkManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$BIN apply --wait
+
+[Install]
+WantedBy=multi-user.target" || true
+
+  write_if_changed "$UNIT_DIR/natlab-hostapd.service" "[Unit]
+Description=natlab: Wi-Fi access point
+
+[Service]
+ExecStartPre=-$(command -v rfkill) unblock wlan
+ExecStart=$(command -v hostapd) $CONF_DIR/hostapd.conf
+Restart=on-failure" || true
+
+  write_if_changed "$UNIT_DIR/natlab-dhcp.service" "[Unit]
+Description=natlab: DHCPv4 server
+After=natlab-hostapd.service
+
+[Service]
+ExecStart=$(command -v dnsmasq) --keep-in-foreground --pid-file=$RUN_DIR/dnsmasq.pid --conf-file=$CONF_DIR/dnsmasq.conf
+Restart=on-failure" || true
+
+  write_if_changed "$UNIT_DIR/natlab-dns.service" "[Unit]
+Description=natlab: DNS resolver (DNS64 in NAT64 mode)
+
+[Service]
+ExecStart=$(command -v unbound) -d -p -c $CONF_DIR/unbound.conf
+ExecReload=/bin/kill -HUP \$MAINPID
+Restart=on-failure" || true
+
+  write_if_changed "$UNIT_DIR/natlab-radvd.service" "[Unit]
+Description=natlab: IPv6 router advertisements
+After=natlab-hostapd.service
+
+[Service]
+ExecStart=$(command -v radvd) --nodaemon -C $CONF_DIR/radvd.conf -p $RUN_DIR/radvd.pid
+ExecReload=/bin/kill -HUP \$MAINPID
+Restart=on-failure" || true
+
+  if have ndppd; then
+    write_if_changed "$UNIT_DIR/natlab-ndppd.service" "[Unit]
+Description=natlab: NDP proxy for the home /64
+
+[Service]
+ExecStart=$(command -v ndppd) -c $CONF_DIR/ndppd.conf
+Restart=on-failure" || true
+  fi
+
+  if have tayga; then
+    local tayga_bin
+    tayga_bin=$(command -v tayga)
+    write_if_changed "$UNIT_DIR/natlab-tayga.service" "[Unit]
+Description=natlab: NAT64 translator
+
+[Service]
+ExecStartPre=-$tayga_bin --rmtun --config $CONF_DIR/tayga.conf
+ExecStartPre=$tayga_bin --mktun --config $CONF_DIR/tayga.conf
+ExecStartPre=$ip_bin link set nat64 up
+ExecStartPre=$ip_bin route replace $NAT64_POOL dev nat64
+ExecStartPre=$ip_bin -6 route replace $NAT64_PREFIX dev nat64
+ExecStartPre=$ip_bin -6 route replace $TAYGA_V6/128 dev nat64
+ExecStart=$tayga_bin --nodetach --config $CONF_DIR/tayga.conf
+ExecStopPost=-$tayga_bin --rmtun --config $CONF_DIR/tayga.conf
+Restart=on-failure" || true
+  fi
+}
+
+cmd_install() {
+  need_root
+  local country="" ssid="" channel="" force=0
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --country) country=${2:-}; shift 2 ;;
+      --ssid) ssid=${2:-}; shift 2 ;;
+      --channel) channel=${2:-}; shift 2 ;;
+      --force) force=1; shift ;;
+      *) usage 1 ;;
+    esac
+  done
+
+  # shellcheck source=/dev/null
+  [[ -f /etc/os-release ]] && source /etc/os-release
+  [[ ${ID:-} == debian || ${ID_LIKE:-} == *debian* ]] || die "expects Raspberry Pi OS (Debian)"
+  have nmcli || die "expects NetworkManager (Raspberry Pi OS Bookworm or later)"
+
+  # Defaults, then any earlier install's settings, then the flags.
+  SSID=natlab COUNTRY="" CHANNEL=6 LAN_IF=eth0 WLAN_IF=wlan0 IPV6_UPSTREAM=auto
+  if [[ -f $CONF_DIR/natlab.conf ]]; then
+    # shellcheck source=/dev/null
+    source "$CONF_DIR/natlab.conf"
+  fi
+  [[ -n $ssid ]] && SSID=$ssid
+  [[ -n $channel ]] && CHANNEL=$channel
+  [[ -n $country ]] && COUNTRY=$country
+  if [[ -z $COUNTRY ]] && have raspi-config; then
+    COUNTRY=$(raspi-config nonint get_wifi_country 2>/dev/null || true)
+  fi
+  [[ $COUNTRY =~ ^[A-Z]{2}$ ]] || die "give the Wi-Fi country code, for example --country NZ"
+  [[ $CHANNEL =~ ^([1-9]|1[0-3])$ ]] || die "--channel must be a 2.4 GHz channel, 1 to 13"
+
+  ip link show dev "$WLAN_IF" >/dev/null 2>&1 || die "no $WLAN_IF interface"
+  link_up "$LAN_IF" || die "$LAN_IF has no link: connect the Pi to the home router by Ethernet"
+  local devices
+  devices=$(nmcli -t -f DEVICE,STATE device 2>/dev/null || true)
+  if [[ $force == 0 && $'\n'$devices == *$'\n'"$WLAN_IF:connected"* ]]; then
+    die "$WLAN_IF is connected to a Wi-Fi network, and install turns it into the lab's access point. If you are logged in over Wi-Fi you will lose the session: log in over Ethernet, then run install again with --force"
+  fi
+
+  echo "Installing packages..."
+  apt-get update -qq
+  local pkg missing=()
+  for pkg in "${REQUIRED_PKGS[@]}"; do
+    installed "$pkg" || missing+=("$pkg")
+  done
+  for pkg in "${OPTIONAL_PKGS[@]}"; do
+    if installed "$pkg"; then continue; fi
+    if apt-cache show "$pkg" >/dev/null 2>&1; then
+      missing+=("$pkg")
+    else
+      warn "package $pkg is not available: $(missing_effect "$pkg")"
+    fi
+  done
+  mkdir -p "$CONF_DIR" "$STATE_DIR/tayga" "$RUN_DIR"
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"
+    printf '%s\n' "${missing[@]}" >>"$CONF_DIR/installed-packages"
+    # The distribution's services would clash with natlab's own units.
+    for pkg in "${missing[@]}"; do
+      case $pkg in
+        hostapd | unbound | radvd | ndppd | tayga) systemctl disable --now "$pkg" 2>/dev/null || true ;;
+      esac
+    done
+  fi
+
+  if [[ ! -f $CONF_DIR/original-sysctl ]]; then
+    {
+      echo "net.ipv4.ip_forward=$(sysctl -n net.ipv4.ip_forward)"
+      echo "net.ipv6.conf.all.forwarding=$(sysctl -n net.ipv6.conf.all.forwarding)"
+    } >"$CONF_DIR/original-sysctl"
+  fi
+  write_conf
+  if [[ ! -f $CONF_DIR/passphrase ]]; then
+    (umask 077 && tr -dc 'A-HJ-NP-Za-km-z2-9' </dev/urandom | head -c 16 >"$CONF_DIR/passphrase")
+  fi
+  chmod 0600 "$CONF_DIR/passphrase"
+  if [[ ! -f $CONF_DIR/mode.env ]]; then
+    preset_values dual
+    IMPAIR_DELAY="" IMPAIR_LOSS=""
+    write_mode
+  fi
+
+  local self
+  self=$(readlink -f "${BASH_SOURCE[0]}")
+  [[ $self == "$BIN" ]] || install -m 0755 "$self" "$BIN"
+
+  write_if_changed "$SYSCTL_CONF" "net.ipv4.ip_forward=1
+net.ipv6.conf.all.forwarding=1
+net.ipv6.conf.$LAN_IF.accept_ra=2
+net.ipv6.conf.$WLAN_IF.keep_addr_on_down=1" || true
+  write_if_changed "$NM_CONF" "[keyfile]
+unmanaged-devices=interface-name:$WLAN_IF" || true
+  write_units
+  systemctl daemon-reload
+  systemctl reload NetworkManager || true
+  nmcli device set "$WLAN_IF" managed no 2>/dev/null || true
+  have raspi-config && raspi-config nonint do_wifi_country "$COUNTRY" || true
+  iw reg set "$COUNTRY" || true
+
+  systemctl enable natlab-apply >/dev/null
+  echo "Starting the lab..."
+  systemctl restart natlab-apply
+  echo
+  cmd_status
+  echo
+  cmd_wifi
+}
+
+cmd_clean() {
+  need_root
+  local purge=0
+  [[ ${1:-} == --purge ]] && purge=1
+  LAN_IF=eth0 WLAN_IF=wlan0
+  if [[ -f $CONF_DIR/natlab.conf ]]; then
+    # shellcheck source=/dev/null
+    source "$CONF_DIR/natlab.conf"
+  fi
+
+  systemctl disable natlab-apply 2>/dev/null || true
+  local u
+  for u in "${UNITS[@]}"; do systemctl stop "$u" 2>/dev/null || true; done
+  nft delete table inet natlab 2>/dev/null || true
+  tc qdisc del dev "$WLAN_IF" root 2>/dev/null || true
+  if [[ -f $RUN_DIR/prefix ]]; then
+    ip -6 route del "$(cat "$RUN_DIR/prefix")" dev "$WLAN_IF" 2>/dev/null || true
+  fi
+  ip addr flush dev "$WLAN_IF" scope global 2>/dev/null || true
+
+  if [[ -f $CONF_DIR/original-sysctl ]]; then
+    sysctl -q -p "$CONF_DIR/original-sysctl" || true
+  fi
+  local pkgs=()
+  if [[ -f $CONF_DIR/installed-packages ]]; then
+    mapfile -t pkgs < <(sort -u "$CONF_DIR/installed-packages")
+  fi
+
+  for u in "${UNITS[@]}"; do rm -f "$UNIT_DIR/$u.service"; done
+  rm -f "$NM_CONF" "$SYSCTL_CONF"
+  rm -rf "$CONF_DIR" "$STATE_DIR" "$RUN_DIR"
+  systemctl daemon-reload
+  systemctl reload NetworkManager 2>/dev/null || true
+  nmcli device set "$WLAN_IF" managed yes 2>/dev/null || true
+
+  if [[ $purge == 1 && ${#pkgs[@]} -gt 0 ]]; then
+    echo "Removing packages: ${pkgs[*]}"
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq "${pkgs[@]}"
+  elif [[ ${#pkgs[@]} -gt 0 ]]; then
+    echo "These packages are left installed; to remove them: sudo apt purge ${pkgs[*]}"
+  fi
+  rm -f "$BIN"
+  echo "natlab removed. $WLAN_IF is managed by NetworkManager again."
+}
+
+main() {
+  [[ $# -ge 1 ]] || usage 1
+  local cmd=$1
+  shift
+  case $cmd in
+    install) cmd_install "$@" ;;
+    apply) cmd_apply "$@" ;;
+    mode) cmd_mode "$@" ;;
+    preset) cmd_preset "$@" ;;
+    impair) cmd_impair "$@" ;;
+    status) cmd_status ;;
+    wifi) cmd_wifi ;;
+    clean) cmd_clean "$@" ;;
+    -h | --help | help) usage 0 ;;
+    *) usage 1 ;;
+  esac
+}
+
+main "$@"
