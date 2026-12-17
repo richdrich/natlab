@@ -13,6 +13,8 @@
 #   sudo natlab mode [--ipv4 home|symmetric|blocked|none] [--ipv6 open|firewalled|blocked|none] [--nat64 on|off]
 #   sudo natlab impair --delay <ms> [--loss <percent>]   |   sudo natlab impair off
 #   natlab status
+#   sudo natlab diag
+#   sudo natlab capture [--seconds <n>] [--if lan|wlan|both] [<tcpdump filter>]
 #   sudo natlab wifi
 #   sudo natlab apply [--wait]
 #   sudo natlab clean [--purge]
@@ -40,6 +42,9 @@ V4_NET=192.168.77.0/24
 V4_ADDR=192.168.77.1
 V4_POOL_START=192.168.77.100
 V4_POOL_END=192.168.77.199
+# Policy routing for native IPv6: the routing table and rule priority the lab owns.
+LAB_TABLE=77
+LAB_RULE_PRIORITY=1077
 ULA_NET=fd77:6e61:746c::/64
 ULA_ADDR=fd77:6e61:746c::1
 NAT66_PREFIX=fd77:6e61:746c:1::/64
@@ -49,7 +54,7 @@ TAYGA_V4=192.168.255.1
 TAYGA_V6=fd77:6e61:746c:64::1
 
 REQUIRED_PKGS=(hostapd dnsmasq-base unbound radvd nftables iw rfkill python3)
-OPTIONAL_PKGS=(ndppd tayga qrencode)
+OPTIONAL_PKGS=(ndppd tayga qrencode tcpdump)
 
 die() { echo "natlab: $*" >&2; exit 1; }
 warn() { echo "natlab: warning: $*" >&2; }
@@ -245,8 +250,6 @@ EOF
 gen_ndppd() {
   cat <<EOF
 proxy $LAN_IF {
-    # Adds a host route to the Wi-Fi for each lab device found, instead of routing the whole /64.
-    autowire yes
     rule $V6_PREFIX {
         iface $WLAN_IF
     }
@@ -269,26 +272,28 @@ gen_nft() {
   local from_lab="" to_lab="" masq_opt=""
   case $IPV4 in
     blocked | none)
-      from_lab+="        meta nfproto ipv4 drop"$'\n'
-      to_lab+="        meta nfproto ipv4 drop"$'\n'
+      from_lab+="        meta nfproto ipv4 counter drop"$'\n'
+      to_lab+="        meta nfproto ipv4 counter drop"$'\n'
       ;;
     symmetric) masq_opt=" fully-random" ;;
   esac
   case $IPV6 in
     blocked | none)
-      from_lab+="        meta nfproto ipv6 drop"$'\n'
-      to_lab+="        meta nfproto ipv6 drop"$'\n'
+      from_lab+="        meta nfproto ipv6 counter drop"$'\n'
+      to_lab+="        meta nfproto ipv6 counter drop"$'\n'
       ;;
   esac
-  [[ $NAT64 == on ]] || from_lab+="        ip6 daddr $NAT64_PREFIX drop"$'\n'
-  to_lab+="        ct state established,related accept"$'\n'
-  to_lab+="        meta nfproto ipv4 drop"$'\n'
+  [[ $NAT64 == on ]] || from_lab+="        ip6 daddr $NAT64_PREFIX counter drop"$'\n'
+  from_lab+="        meta nfproto ipv4 counter accept"$'\n'
+  to_lab+="        ct state established,related meta nfproto ipv4 counter accept"$'\n'
+  to_lab+="        ct state established,related meta nfproto ipv6 counter accept"$'\n'
+  to_lab+="        meta nfproto ipv4 counter drop"$'\n'
   if [[ $IPV6 == firewalled ]]; then
-    to_lab+="        meta nfproto ipv6 drop"$'\n'
+    to_lab+="        meta nfproto ipv6 counter drop"$'\n'
   fi
   local nat66=""
   if [[ $V6_UPSTREAM_IN_USE == nat66 ]]; then
-    nat66="        oifname \"$LAN_IF\" ip6 saddr $NAT66_PREFIX masquerade"
+    nat66="        oifname \"$LAN_IF\" ip6 saddr $NAT66_PREFIX counter masquerade"
   fi
   cat <<EOF
 table inet natlab {
@@ -301,15 +306,15 @@ table inet natlab {
         oifname "$WLAN_IF" jump to_lab
     }
     chain from_lab {
-${from_lab}        accept
+${from_lab}        counter accept
     }
     chain to_lab {
-${to_lab}        accept
+${to_lab}        counter accept
     }
     chain postrouting {
         type nat hook postrouting priority srcnat; policy accept;
-        oifname "$LAN_IF" ip saddr $V4_NET masquerade$masq_opt
-        oifname "$LAN_IF" ip saddr $NAT64_POOL masquerade
+        oifname "$LAN_IF" ip saddr $V4_NET counter masquerade$masq_opt
+        oifname "$LAN_IF" ip saddr $NAT64_POOL counter masquerade
 $nat66
     }
 }
@@ -328,6 +333,11 @@ svc() {
   else
     systemctl stop "$unit" 2>/dev/null || true
   fi
+}
+
+clear_lab_rules() {
+  while ip -6 rule del priority "$LAB_RULE_PRIORITY" 2>/dev/null; do :; done
+  ip -6 route flush table "$LAB_TABLE" 2>/dev/null || true
 }
 
 link_up() { [[ $(ip -o link show dev "$1" 2>/dev/null || true) == *LOWER_UP* ]]; }
@@ -360,15 +370,20 @@ cmd_apply() {
   resolve_v6_upstream "$wait_secs"
   local prev_prefix=""
   [[ -f $RUN_DIR/prefix ]] && prev_prefix=$(cat "$RUN_DIR/prefix")
-  # Never route the home /64 to the Wi-Fi as a whole: the Pi would then send its own replies to
-  # home hosts (such as an SSH session) out of the Wi-Fi. With the NDP proxy, ndppd's autowire
-  # adds a host route for each lab device it finds. Only the NAT66 prefix is routed whole.
   local p
   for p in "$prev_prefix" "$V6_PREFIX"; do
     if [[ -n $p ]]; then ip -6 route del "$p" dev "$WLAN_IF" 2>/dev/null || true; fi
   done
+  clear_lab_rules
   if [[ $V6_UPSTREAM_IN_USE == nat66 ]]; then
     ip -6 route replace "$V6_PREFIX" dev "$WLAN_IF" metric 50
+  else
+    # The home /64 is on the uplink too, so it can't simply be routed to the Wi-Fi: the Pi would
+    # then send its own replies to home hosts (such as an SSH session) out of the Wi-Fi. Only
+    # traffic arriving on the uplink for the /64 is for a lab device (ndppd answered for it), so a
+    # rule sends just that to the Wi-Fi. The Pi's own traffic and the lab's own use the main table.
+    ip -6 route replace "$V6_PREFIX" dev "$WLAN_IF" table "$LAB_TABLE"
+    ip -6 rule add priority "$LAB_RULE_PRIORITY" iif "$LAN_IF" to "$V6_PREFIX" lookup "$LAB_TABLE"
   fi
   echo "$V6_PREFIX" >"$RUN_DIR/prefix"
   echo "$V6_UPSTREAM_IN_USE" >"$RUN_DIR/upstream"
@@ -546,6 +561,74 @@ cmd_status() {
   ip -6 neigh show dev "$WLAN_IF" 2>/dev/null | grep -v -e FAILED -e '^fe80' | awk '{printf "  %s %s\n", $1, $3}' || true
 }
 
+# Everything useful for working out why a device gets no connection, in one read-only report.
+cmd_diag() {
+  need_root
+  load_conf
+  echo "=== sysctl"
+  sysctl net.ipv4.ip_forward net.ipv6.conf.all.forwarding "net.ipv6.conf.$LAN_IF.accept_ra" "net.ipv4.conf.all.rp_filter" "net.ipv4.conf.$LAN_IF.rp_filter" "net.ipv4.conf.$WLAN_IF.rp_filter"
+  echo "=== links"
+  ip -d link show dev "$LAN_IF" | head -n 3
+  ip -d link show dev "$WLAN_IF" | head -n 3
+  echo "=== nftables (all tables)"
+  nft list tables
+  nft list table inet natlab
+  echo "=== IPv4 routes"
+  ip route
+  echo "=== IPv6 routes"
+  ip -6 route
+  echo "=== IPv6 neighbours on $WLAN_IF"
+  ip -6 neigh show dev "$WLAN_IF"
+  echo "=== DHCP leases"
+  cat "$STATE_DIR/dnsmasq.leases" 2>/dev/null || true
+  echo "=== conntrack (lab flows)"
+  local v6_head
+  v6_head=$(cat "$RUN_DIR/prefix" 2>/dev/null || echo none)
+  v6_head=${v6_head%%::*}
+  if [[ -r /proc/net/nf_conntrack ]]; then
+    grep -e "${V4_NET%.*/*}" -e "$v6_head" /proc/net/nf_conntrack | head -n 20 || true
+  else
+    echo "(no /proc/net/nf_conntrack)"
+  fi
+  echo "=== recent logs"
+  journalctl -b --no-pager -u natlab-ndppd -u natlab-radvd -u natlab-dns -n 30
+}
+
+# Prints packets on the uplink, the Wi-Fi or both for a while. The default filter shows IPv6
+# neighbour discovery and router advertisements, plus IPv6 to or from the lab's addresses.
+cmd_capture() {
+  need_root
+  load_conf
+  have tcpdump || die "tcpdump is not installed: run install again"
+  local secs=20 which=both
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --seconds) [[ ${2:-} =~ ^[0-9]+$ ]] || die "--seconds takes a number"; secs=$2; shift 2 ;;
+      --if) check_choice if "${2:-}" lan wlan both; which=$2; shift 2 ;;
+      *) break ;;
+    esac
+  done
+  local filter="$*"
+  if [[ -z $filter ]]; then
+    filter="icmp6 and (ip6[40] >= 133 and ip6[40] <= 136)"
+    local prefix
+    prefix=$(cat "$RUN_DIR/prefix" 2>/dev/null || true)
+    [[ -n $prefix ]] && filter="($filter) or (ip6 net $prefix and not icmp6)"
+  fi
+  local ifs=()
+  case $which in
+    lan) ifs=("$LAN_IF") ;;
+    wlan) ifs=("$WLAN_IF") ;;
+    both) ifs=("$LAN_IF" "$WLAN_IF") ;;
+  esac
+  local i pids=()
+  for i in "${ifs[@]}"; do
+    timeout "$secs" tcpdump -l -n -i "$i" "$filter" 2>/dev/null | sed -u "s/^/$i /" &
+    pids+=($!)
+  done
+  wait "${pids[@]}" || true
+}
+
 cmd_wifi() {
   need_root
   load_conf
@@ -562,11 +645,22 @@ missing_effect() {
   case $1 in
     ndppd) echo "IPv6 will be NAT66, not native" ;;
     tayga) echo "NAT64 will not work" ;;
+    tcpdump) echo "no natlab capture" ;;
     *) echo "no Wi-Fi QR code" ;;
   esac
 }
 
 installed() { [[ $(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true) == "install ok installed" ]]; }
+
+# Writes a service unit, and notes it in CHANGED_UNITS when its content changed, so install
+# restarts it if it is running.
+CHANGED_UNITS=()
+write_unit() {
+  local name=$1 content=$2
+  if write_if_changed "$UNIT_DIR/$name.service" "$content"; then
+    CHANGED_UNITS+=("$name")
+  fi
+}
 
 write_units() {
   local ip_bin
@@ -584,7 +678,7 @@ ExecStart=$BIN apply --wait
 [Install]
 WantedBy=multi-user.target" || true
 
-  write_if_changed "$UNIT_DIR/natlab-hostapd.service" "[Unit]
+  write_unit natlab-hostapd "[Unit]
 Description=natlab: Wi-Fi access point
 
 [Service]
@@ -592,7 +686,7 @@ ExecStartPre=-$(command -v rfkill) unblock wlan
 ExecStart=$(command -v hostapd) $CONF_DIR/hostapd.conf
 Restart=on-failure" || true
 
-  write_if_changed "$UNIT_DIR/natlab-dhcp.service" "[Unit]
+  write_unit natlab-dhcp "[Unit]
 Description=natlab: DHCPv4 server
 After=natlab-hostapd.service
 
@@ -600,7 +694,7 @@ After=natlab-hostapd.service
 ExecStart=$(command -v dnsmasq) --keep-in-foreground --pid-file=$RUN_DIR/dnsmasq.pid --conf-file=$CONF_DIR/dnsmasq.conf
 Restart=on-failure" || true
 
-  write_if_changed "$UNIT_DIR/natlab-dns.service" "[Unit]
+  write_unit natlab-dns "[Unit]
 Description=natlab: DNS resolver (DNS64 in NAT64 mode)
 
 [Service]
@@ -608,7 +702,7 @@ ExecStart=$(command -v unbound) -d -p -c $CONF_DIR/unbound.conf
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure" || true
 
-  write_if_changed "$UNIT_DIR/natlab-radvd.service" "[Unit]
+  write_unit natlab-radvd "[Unit]
 Description=natlab: IPv6 router advertisements
 After=natlab-hostapd.service
 
@@ -618,18 +712,18 @@ ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure" || true
 
   if have ndppd; then
-    write_if_changed "$UNIT_DIR/natlab-ndppd.service" "[Unit]
+    write_unit natlab-ndppd "[Unit]
 Description=natlab: NDP proxy for the home /64
 
 [Service]
-ExecStart=$(command -v ndppd) -c $CONF_DIR/ndppd.conf
+ExecStart=$(command -v ndppd) -vv -c $CONF_DIR/ndppd.conf
 Restart=on-failure" || true
   fi
 
   if have tayga; then
     local tayga_bin
     tayga_bin=$(command -v tayga)
-    write_if_changed "$UNIT_DIR/natlab-tayga.service" "[Unit]
+    write_unit natlab-tayga "[Unit]
 Description=natlab: NAT64 translator
 
 [Service]
@@ -744,6 +838,9 @@ net.ipv6.conf.$WLAN_IF.keep_addr_on_down=1" || true
 unmanaged-devices=interface-name:$WLAN_IF" || true
   write_units
   systemctl daemon-reload
+  if [[ ${#CHANGED_UNITS[@]} -gt 0 ]]; then
+    systemctl try-restart "${CHANGED_UNITS[@]}" || true
+  fi
   systemctl reload NetworkManager || true
   nmcli device set "$WLAN_IF" managed no 2>/dev/null || true
   have raspi-config && raspi-config nonint do_wifi_country "$COUNTRY" || true
@@ -776,6 +873,7 @@ cmd_clean() {
   if [[ -f $RUN_DIR/prefix ]]; then
     ip -6 route del "$(cat "$RUN_DIR/prefix")" dev "$WLAN_IF" 2>/dev/null || true
   fi
+  clear_lab_rules
   ip addr flush dev "$WLAN_IF" scope global 2>/dev/null || true
 
   if [[ -f $CONF_DIR/original-sysctl ]]; then
@@ -814,6 +912,8 @@ main() {
     preset) cmd_preset "$@" ;;
     impair) cmd_impair "$@" ;;
     status) cmd_status ;;
+    diag) cmd_diag ;;
+    capture) cmd_capture "$@" ;;
     wifi) cmd_wifi ;;
     clean) cmd_clean "$@" ;;
     -h | --help | help) usage 0 ;;
