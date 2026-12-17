@@ -161,7 +161,7 @@ The selftest doesn't cover inbound traffic to the client (open versus firewalled
 
 ### Results on a Starlink connection
 
-On Starlink, IPv4 is behind carrier-grade NAT (CGNAT), and IPv6 is native but the Starlink router blocks unsolicited inbound IPv6. In the `dual` preset an iPhone's Bingle popover showed the same as on the home Wi-Fi: IPv4 Restricted cone, IPv6 Direct out only, IPv6 in use. So the lab's `--ipv6 open` can't be more open than that on Starlink.
+On Starlink, IPv4 is behind carrier-grade NAT (CGNAT), and IPv6 is native but the Starlink router blocks unsolicited inbound IPv6. In the `dual` preset, an app's NAT classification on an iPhone was the same as on the home Wi-Fi: IPv4 restricted cone, and IPv6 outbound only (no unsolicited inbound). So the lab's `--ipv6 open` can't be more open than that on Starlink.
 
 ## 6. Diagnose
 
