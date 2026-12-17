@@ -163,6 +163,28 @@ The selftest doesn't cover inbound traffic to the client (open versus firewalled
 
 On Starlink, IPv4 is behind carrier-grade NAT (CGNAT), and IPv6 is native but the Starlink router blocks unsolicited inbound IPv6. In the `dual` preset, an app's NAT classification on an iPhone was the same as on the home Wi-Fi: IPv4 restricted cone, and IPv6 outbound only (no unsolicited inbound). So the lab's `--ipv6 open` can't be more open than that on Starlink.
 
+### Run your own program in the lab
+
+`natlab client` keeps the selftest's virtual client up, so a program under test can run in the lab while you change the network under it with `natlab mode` or `natlab preset`. This is the way to test a networking program's behaviour in each configuration automatically, without a phone.
+
+| Command | What it does |
+|---|---|
+| `sudo natlab client up` | Creates the client, if it isn't there yet, and joins it to the lab. Prints its addresses and routes. |
+| `sudo natlab client rejoin` | Leaves and joins again: drops the addresses, then retries DHCP and waits for router advertisements. Run it after `preset` for a fresh join. |
+| `sudo natlab client exec [--user <name>] -- <command>` | Runs a command in the lab, as root or as `<name>`. Its exit status is the command's. |
+| `sudo natlab client status` | Prints the client's addresses and routes. |
+| `sudo natlab client down` | Removes the client. |
+
+For example, to see what a program reports when IPv4 drops out from under it:
+
+```
+sudo natlab preset dual && sudo natlab client up && (sudo natlab client exec --user "$USER" -- ./myprogram > run.log 2>&1 &) && sleep 60 && sudo natlab mode --ipv4 blocked && sleep 60 && sudo natlab mode --ipv4 home
+```
+
+To make the client's link go down, as when a device leaves every network, run `sudo natlab client exec -- ip link set dev natlab-t1 down`. `client rejoin` brings it back.
+
+`selftest` uses the same client and removes it when it finishes, so don't run the two at once.
+
 ## 6. Diagnose
 
 - **`sudo natlab diag`:** one read-only report covering forwarding settings, the bridge, the firewall table with packet counters, routes, the IPv6 rules and table 77, neighbours, NDP proxy entries, DHCP leases and recent service logs.

@@ -15,8 +15,10 @@
 #   sudo natlab impair --delay <ms> [--loss <percent>]   |   sudo natlab impair off
 #   natlab status
 #   sudo natlab selftest [--verbose]
+#   sudo natlab client up|rejoin|status|down
+#   sudo natlab client exec [--user <name>] -- <command> [<args>...]
 #   sudo natlab diag
-#   sudo natlab capture [--seconds <n>] [--if lan|lab|wlan|both] [<tcpdump filter>]
+#   sudo natlab capture [--seconds <n>] [--if lan|lab|wlan|nat64|both] [<tcpdump filter>]
 #   sudo natlab wifi
 #   sudo natlab apply [--wait]
 #   sudo natlab clean [--purge]
@@ -887,11 +889,17 @@ selftest_setup() {
   ip link set dev "$TEST_HOST_IF" master "$LAB_IF" up
   nsx ip link set lo up
   nsx sysctl -q -w net.ipv6.conf.all.forwarding=0 "net.ipv6.conf.$TEST_IF.accept_ra=1" "net.ipv6.conf.$TEST_IF.use_tempaddr=0"
+  # The lab's resolvers, as DHCP and router advertisements give them to a phone. ip netns exec
+  # puts this file in place of /etc/resolv.conf; without it, programs in the client would use
+  # the Pi's own resolver, which the client can't reach without IPv4.
+  mkdir -p "/etc/netns/$TEST_NS"
+  printf 'nameserver %s\nnameserver %s\noptions timeout:2\n' "$V4_ADDR" "$ULA_ADDR" >"/etc/netns/$TEST_NS/resolv.conf"
 }
 
 selftest_teardown() {
   ip netns del "$TEST_NS" 2>/dev/null || true
   ip link del "$TEST_HOST_IF" 2>/dev/null || true
+  rm -rf "/etc/netns/$TEST_NS"
 }
 
 selftest_restore() {
@@ -1000,6 +1008,7 @@ ping4() { ping_any -4 1.1.1.1; }
 ping6() { ping_any -6 2606:4700:4700::1111; }
 ping_nat64() { ping_any -6 64:ff9b::101:101; }
 helper() { nsx python3 -I "$RUN_DIR/selftest.py" "$@"; }
+client_resolves_nat64() { [[ $(nsx getent ahostsv6 ipv4only.arpa 2>/dev/null || true) == *64:ff9b::* ]]; }
 dns64_synthesises() { [[ $(helper dns "$ULA_ADDR" ipv4only.arpa AAAA 2>/dev/null || true) == 64:ff9b::* ]]; }
 
 # Mapped addresses from two STUN servers through one socket: one distinct port means the mapping
@@ -1062,6 +1071,7 @@ cmd_selftest() {
   expect 0 "IPv4 does not reach the internet" ping4
   expect 1 "IPv6 reaches the internet" ping6
   expect 0 "NAT64 prefix is not routed" ping_nat64
+  expect 1 "the client resolves names through its own resolver configuration" nsx getent ahostsv6 example.com
 
   echo "nat64 (no IPv4, IPv6 open, NAT64 and DNS64)"
   selftest_mode none open on
@@ -1069,6 +1079,7 @@ cmd_selftest() {
   result "$([[ $TEST_LEASE == 0 ]] && echo 1 || echo 0)" "no DHCPv4 lease"
   expect 1 "IPv6 reaches the internet" ping6
   expect 1 "DNS64 synthesises ipv4only.arpa in 64:ff9b::/96" dns64_synthesises
+  expect 1 "the client resolves an IPv4-only name to 64:ff9b:: through its own resolver configuration" client_resolves_nat64
   expect 1 "an IPv4 host is reachable through NAT64 (64:ff9b::1.1.1.1)" ping_nat64
   expect 1 "PREF64 is in the router advertisements" grep -q nat64prefix "$CONF_DIR/radvd.conf"
 
@@ -1109,6 +1120,73 @@ cmd_selftest() {
   trap - EXIT
   echo "selftest: $SELFTEST_PASSES passed, $SELFTEST_FAILS failed"
   [[ $SELFTEST_FAILS -eq 0 ]]
+}
+
+# --- client ----------------------------------------------------------------------------------------
+#
+# The selftest's virtual client, kept up so that a program under test can run in the lab while
+# `natlab mode` changes the network under it. selftest uses the same namespace and removes it when
+# it finishes, so don't run both at once.
+
+client_exists() { [[ -e /run/netns/$TEST_NS ]]; }
+
+client_show() {
+  echo "client: $TEST_NS, lease=$TEST_LEASE"
+  nsx ip -br addr show dev "$TEST_IF" | sed 's/^/  /'
+  nsx ip route | sed 's/^/  route4 /'
+  nsx ip -6 route | grep -v '^fe80' | sed 's/^/  route6 /' || true
+}
+
+cmd_client() {
+  need_root
+  load_conf
+  local sub=${1:-}
+  [[ $# -gt 0 ]] && shift
+  case $sub in
+    up)
+      have udhcpc || die "udhcpc is not installed: run install again"
+      if ! client_exists; then
+        selftest_setup
+      else
+        selftest_files
+      fi
+      selftest_rejoin
+      client_show
+      ;;
+    rejoin)
+      client_exists || die "no lab client: run sudo natlab client up"
+      selftest_files
+      selftest_rejoin
+      client_show
+      ;;
+    status)
+      client_exists || die "no lab client: run sudo natlab client up"
+      TEST_LEASE=$([[ $(nsx ip -4 -o addr show dev "$TEST_IF" scope global 2>/dev/null || true) == *inet* ]] && echo 1 || echo 0)
+      client_show
+      ;;
+    exec)
+      client_exists || die "no lab client: run sudo natlab client up"
+      local user=""
+      while [[ $# -gt 0 && $1 != -- ]]; do
+        case $1 in
+          --user) user=${2:-}; [[ -n $user ]] || die "--user takes a user name"; shift 2 ;;
+          *) usage 1 ;;
+        esac
+      done
+      [[ ${1:-} == -- ]] && shift
+      [[ $# -gt 0 ]] || die "client exec needs a command after --"
+      trap - ERR
+      if [[ -n $user ]]; then
+        exec ip netns exec "$TEST_NS" runuser -u "$user" -- "$@"
+      fi
+      exec ip netns exec "$TEST_NS" "$@"
+      ;;
+    down)
+      selftest_teardown
+      echo "lab client removed"
+      ;;
+    *) usage 1 ;;
+  esac
 }
 
 cmd_wifi() {
@@ -1400,6 +1478,7 @@ main() {
     impair) cmd_impair "$@" ;;
     status) cmd_status ;;
     selftest) cmd_selftest "$@" ;;
+    client) cmd_client "$@" ;;
     diag) cmd_diag ;;
     capture) cmd_capture "$@" ;;
     wifi) cmd_wifi ;;
