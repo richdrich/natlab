@@ -2,8 +2,6 @@
 
 A network lab for testing on different IP and NAT configurations. A test device (iPhone, Mac, Android phone) joins the lab's Wi-Fi network, and a configurator page or REST API picks the network it gets: IPv4 only, IPv6 only with NAT64, full cone, restricted cone, port-restricted cone or symmetric NAT, firewalled IPv6, or mid-session loss of one IP family.
 
-Tracked in bingle_admin #180.
-
 ## Why Wi-Fi, not a VPN
 
 A VPN (virtual private network) on the phone sits on top of the phone's real network. Changing the lab's mode then raises no network-change event on the phone, and iOS doesn't run CLAT (its own IPv4-to-IPv6 translation, 464XLAT) through a VPN. A Wi-Fi network from the lab gives the phone a real network: real router advertisements, DHCP (Dynamic Host Configuration Protocol), network-change events and CLAT.

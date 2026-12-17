@@ -4,8 +4,7 @@ The maintainers load a shared way of working for all Bingle repositories (issues
 
 ## Repository
 
-- Public. natlab is a general network lab; it was built for Bingle, but nothing in it is Bingle-specific. Bingle's own test runner for the lab lives in bingle_rust.
-- The design and plan are tracked in a private Bingle issue (bingle_admin #180). Refer to it by name only, never by link, and never put private details (home addresses, prefixes, passphrases, host names) in this repository, its issues or its PRs.
+- Public. Never put private details (home addresses, prefixes, passphrases, host names) in this repository, its issues or its PRs.
 - The default branch is `master`. The root checkout holds it and is never altered directly.
 - Do all development in a worktree under `.claude/worktrees/`, through branch → PR → review → merge.
 
