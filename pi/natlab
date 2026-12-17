@@ -22,7 +22,8 @@
 # drop-in, the nftables table "inet natlab", and /usr/local/sbin/natlab. clean --purge also removes
 # the packages install added. The distribution's own services for those packages are left disabled.
 
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "natlab: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 CONF_DIR=/etc/natlab
 STATE_DIR=/var/lib/natlab
@@ -694,8 +695,11 @@ cmd_install() {
     } >"$CONF_DIR/original-sysctl"
   fi
   write_conf
-  if [[ ! -f $CONF_DIR/passphrase ]]; then
-    (umask 077 && tr -dc 'A-HJ-NP-Za-km-z2-9' </dev/urandom | head -c 16 >"$CONF_DIR/passphrase")
+  if [[ ! -s $CONF_DIR/passphrase ]]; then
+    # A finite read: an endless tr into head would die of SIGPIPE, which pipefail makes fatal.
+    local pass
+    pass=$(head -c 1024 /dev/urandom | LC_ALL=C tr -dc 'A-HJ-NP-Za-km-z2-9')
+    (umask 077 && printf '%s\n' "${pass:0:16}" >"$CONF_DIR/passphrase")
   fi
   chmod 0600 "$CONF_DIR/passphrase"
   if [[ ! -f $CONF_DIR/mode.env ]]; then
