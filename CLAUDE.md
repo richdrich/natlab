@@ -4,15 +4,21 @@ The maintainers load a shared way of working for all Bingle repositories (issues
 
 ## Repository
 
-- Private. Issues for this work are tracked in bingle_admin (see #180), not here.
+- Public. natlab is a general network lab; it was built for Bingle, but nothing in it is Bingle-specific. Bingle's own test runner for the lab lives in bingle_rust.
+- The design and plan are tracked in a private Bingle issue (bingle_admin #180). Refer to it by name only, never by link, and never put private details (home addresses, prefixes, passphrases, host names) in this repository, its issues or its PRs.
 - The default branch is `master`. The root checkout holds it and is never altered directly.
 - Do all development in a worktree under `.claude/worktrees/`, through branch → PR → review → merge.
 
-## Layout (planned)
+## Layout
 
-- `pi/`: the Raspberry Pi setup script, the mode engine and the configurator.
-- `aws/`: the CloudFormation stack and its script.
-- `docs/modes/`: one page per mode, with what the app should report.
+- `pi/`: the Raspberry Pi lab router (`pi/natlab`) and its guide.
+- `aws/` (planned): the CloudFormation stack and its script.
+- `docs/modes/` (planned): one page per mode, with what the app should report.
+
+## Testing
+
+- `shellcheck pi/natlab` must pass.
+- Run `sudo natlab selftest` on the Pi after any change to the mode engine, and before a PR is marked ready.
 
 ## Conventions
 
