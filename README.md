@@ -1,8 +1,6 @@
 # natlab
 
-A network lab for testing Bingle on different IP configurations. A test device (iPhone, Mac, Android phone) joins the lab's Wi-Fi network, and a configurator page or REST API picks the network it gets: IPv4 only, IPv6 only with NAT64, full cone, restricted cone, port-restricted cone or symmetric NAT, firewalled IPv6, or mid-session loss of one IP family.
-
-Tracked in bingle_admin #180.
+A network lab for testing on different IP and NAT configurations. A test device (iPhone, Mac, Android phone) joins the lab's Wi-Fi network, and a configurator page or REST API picks the network it gets: IPv4 only, IPv6 only with NAT64, full cone, restricted cone, port-restricted cone or symmetric NAT, firewalled IPv6, or mid-session loss of one IP family.
 
 ## Why Wi-Fi, not a VPN
 
@@ -12,33 +10,37 @@ A VPN (virtual private network) on the phone sits on top of the phone's real net
 
 ### Tier 1: Raspberry Pi 4 router
 
+Built: `pi/natlab`, one script; [pi/README.md](pi/README.md) has setup, modes, the selftest and diagnosis.
+
 ```
-home router ──Ethernet── Pi 4 ──Wi-Fi AP── test device
- (native IPv6,             nftables, Jool/Tayga,
-  NATed IPv4)              Unbound, radvd, dnsmasq, tc
+home router ──eth0── Pi 4 ──br-natlab──┬── wlan0 (access point) ── test device
+ (native IPv6,         nftables, Tayga, └── natlab-t0 ── selftest client (namespace)
+  NATed IPv4)          Unbound, radvd, dnsmasq, tc, NDP proxy
 ```
 
 - **Uplink:** the Pi's Ethernet port to the home router.
-- **Test SSID:** the built-in Wi-Fi as an access point (hostapd).
+- **Lab side:** a bridge, `br-natlab`, holding the built-in Wi-Fi as an access point (hostapd) and, during `selftest`, a virtual client.
 - **Addressing and names:**
   - dnsmasq gives out IPv4 addresses.
-  - radvd sends IPv6 router advertisements, with PREF64 (which advertises the NAT64 prefix) when the radvd version supports it.
-  - Unbound resolves names, with DNS64 (synthesised IPv6 addresses for IPv4-only names) when the mode needs it.
-- **Behaviour:** nftables, Jool or Tayga and `tc netem`, all driven from one mode description.
+  - radvd sends IPv6 router advertisements, with PREF64 (which advertises the NAT64 prefix).
+  - Unbound resolves names, with DNS64 (synthesised IPv6 addresses for IPv4-only names) when NAT64 is on.
+- **Behaviour:** nftables, Tayga and `tc netem`, all driven from one mode description.
 
 Modes the Pi provides alone:
 
 | Mode | How |
 |---|---|
-| IPv6 only + NAT64/DNS64 | Jool or Tayga on `64:ff9b::/96`, home IPv4 outside; no IPv4 on the SSID |
-| IPv4 symmetric | `masquerade random-fully` over the home NAT |
-| IPv4 pass-through | the home NAT's own behaviour |
-| IPv6 open | public addresses from DHCPv6 prefix delegation if the home router offers it, else an NDP (Neighbor Discovery Protocol) proxy for the home /64 |
+| IPv6 only + NAT64/DNS64 | Tayga on `64:ff9b::/96`, home IPv4 outside; no IPv4 on the SSID |
+| IPv4 symmetric | `masquerade fully-random` over the home NAT |
+| IPv4 home | the Pi's NAT, then the home NAT's own behaviour |
+| IPv6 open | native addresses from the home /64, through natlab's own NDP (Neighbor Discovery Protocol) proxy and a policy-routing table |
 | IPv6 firewalled | stateful nftables: inbound only for flows the client started |
-| Family off | drop all traffic of one family, mid-session |
-| Impairment | `tc netem` latency, loss and jitter |
+| Family blocked or none | drop one family mid-session (the device keeps its address), or stop handing it out |
+| Impairment | `tc netem` latency and loss |
 
 A genuine network change is the phone switching between the lab SSID and the home Wi-Fi.
+
+`sudo natlab selftest` checks every mode with a virtual client (32 checks), without a phone.
 
 ### Tier 2: AWS slots
 
@@ -70,7 +72,7 @@ A small web app on the Pi, reachable from the LAN only:
 
 ## Plan
 
-1. Pi: a setup script, the mode engine, and the configurator.
-2. AWS: a CloudFormation stack and script (`up`, `down`, `status`), the slot modes, and the Pi-to-slot tunnel.
+1. Pi: a setup script, the mode engine and a selftest. **Done** (`pi/natlab`). The configurator page is still to do; until then, modes are set over SSH.
+2. AWS: a CloudFormation stack and script (`up`, `down`, `status`), the slot modes, and the Pi-to-slot tunnel. On a Starlink uplink this is also the only way to get open inbound IPv6, because the Starlink router blocks it.
 3. A `bingle_cli` matrix runner on the slots.
 4. One page per mode saying what the app should report.

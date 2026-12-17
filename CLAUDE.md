@@ -4,15 +4,20 @@ The maintainers load a shared way of working for all Bingle repositories (issues
 
 ## Repository
 
-- Private. Issues for this work are tracked in bingle_admin (see #180), not here.
+- Public. Never put private details (home addresses, prefixes, passphrases, host names) in this repository, its issues or its PRs.
 - The default branch is `master`. The root checkout holds it and is never altered directly.
 - Do all development in a worktree under `.claude/worktrees/`, through branch → PR → review → merge.
 
-## Layout (planned)
+## Layout
 
-- `pi/`: the Raspberry Pi setup script, the mode engine and the configurator.
-- `aws/`: the CloudFormation stack and its script.
-- `docs/modes/`: one page per mode, with what the app should report.
+- `pi/`: the Raspberry Pi lab router (`pi/natlab`) and its guide.
+- `aws/` (planned): the CloudFormation stack and its script.
+- `docs/modes/` (planned): one page per mode, with what the app should report.
+
+## Testing
+
+- `shellcheck pi/natlab` must pass.
+- Run `sudo natlab selftest` on the Pi after any change to the mode engine, and before a PR is marked ready.
 
 ## Conventions
 

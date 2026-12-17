@@ -1,0 +1,1412 @@
+#!/usr/bin/env bash
+# pi/natlab
+#
+# Purpose: turn a Raspberry Pi 4 running Raspberry Pi OS Lite (64-bit) into a Wi-Fi test router
+# whose IP configuration is a setting: IPv4 behind NAT or symmetric NAT, IPv6 open or firewalled,
+# IPv6 only with NAT64/DNS64, either family blocked mid-session, and latency or loss. The Pi's
+# Ethernet port is the uplink to the home router; its built-in Wi-Fi is the test network, bridged
+# (br-natlab) so that selftest can attach a virtual client beside the Wi-Fi devices. See
+# pi/README.md for the setup steps and what each mode should look like from the app.
+#
+# Usage:
+#   sudo ./natlab install [--country <CC>] [--ssid <name>] [--channel <n>] [--force]
+#   sudo natlab preset dual|v4only|v6only|nat64|symmetric
+#   sudo natlab mode [--ipv4 home|symmetric|blocked|none] [--ipv6 open|firewalled|blocked|none] [--nat64 on|off]
+#   sudo natlab impair --delay <ms> [--loss <percent>]   |   sudo natlab impair off
+#   natlab status
+#   sudo natlab selftest [--verbose]
+#   sudo natlab diag
+#   sudo natlab capture [--seconds <n>] [--if lan|lab|wlan|both] [<tcpdump filter>]
+#   sudo natlab wifi
+#   sudo natlab apply [--wait]
+#   sudo natlab clean [--purge]
+#
+# Everything install creates is listed in this file and removed by clean: the systemd units
+# natlab-*.service, /etc/natlab, /var/lib/natlab, /run/natlab, one NetworkManager and one sysctl
+# drop-in, the bridge br-natlab, the nftables table "inet natlab", IPv6 routing table 77 and its
+# rule, and /usr/local/sbin/natlab. clean --purge also removes the packages install added. The
+# distribution's own services for those packages are left disabled.
+
+set -Eeuo pipefail
+trap 'echo "natlab: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
+
+CONF_DIR=/etc/natlab
+STATE_DIR=/var/lib/natlab
+RUN_DIR=/run/natlab
+BIN=/usr/local/sbin/natlab
+UNIT_DIR=/etc/systemd/system
+NM_CONF=/etc/NetworkManager/conf.d/90-natlab.conf
+SYSCTL_CONF=/etc/sysctl.d/90-natlab.conf
+UNITS=(natlab-apply natlab-hostapd natlab-dhcp natlab-dns natlab-radvd natlab-ndp natlab-tayga)
+# Units earlier versions installed, which install and clean remove.
+OLD_UNITS=(natlab-ndppd)
+
+# The lab side: a bridge holding the Wi-Fi (and, during selftest, a virtual client). Every lab
+# service and rule works on the bridge, never on the Wi-Fi interface directly.
+LAB_IF=br-natlab
+TEST_NS=natlab-test
+TEST_HOST_IF=natlab-t0
+TEST_IF=natlab-t1
+
+# Lab addressing. The ULA (unique local address) prefix on the lab side holds the DNS server's
+# IPv6 address. With native IPv6 it is advertised alongside the home /64; with NAT66 it isn't.
+V4_NET=192.168.77.0/24
+V4_ADDR=192.168.77.1
+V4_POOL_START=192.168.77.100
+V4_POOL_END=192.168.77.199
+# Policy routing for native IPv6: the routing table and rule priority the lab owns.
+LAB_TABLE=77
+LAB_RULE_PRIORITY=1077
+ULA_NET=fd77:6e61:746c::/64
+ULA_ADDR=fd77:6e61:746c::1
+NAT66_PREFIX=fd77:6e61:746c:1::/64
+NAT64_PREFIX=64:ff9b::/96
+NAT64_POOL=192.168.255.0/24
+TAYGA_V4=192.168.255.1
+TAYGA_V6=fd77:6e61:746c:64::1
+
+REQUIRED_PKGS=(hostapd dnsmasq-base unbound radvd nftables iw rfkill python3)
+OPTIONAL_PKGS=(tayga qrencode tcpdump udhcpc)
+
+die() { echo "natlab: $*" >&2; exit 1; }
+warn() { echo "natlab: warning: $*" >&2; }
+need_root() { [[ $EUID -eq 0 ]] || die "run this with sudo"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+usage() {
+  sed -n '/^# Usage:/,/^#$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  exit "${1:-0}"
+}
+
+# Configuration: natlab.conf (no secrets, world-readable), passphrase (root only), mode.env.
+load_conf() {
+  [[ -f $CONF_DIR/natlab.conf ]] || die "not installed: run sudo ./natlab install"
+  # shellcheck source=/dev/null
+  source "$CONF_DIR/natlab.conf"
+  # shellcheck source=/dev/null
+  source "$CONF_DIR/mode.env"
+}
+
+write_conf() {
+  {
+    printf 'SSID=%q\n' "$SSID"
+    printf 'COUNTRY=%q\n' "$COUNTRY"
+    printf 'CHANNEL=%q\n' "$CHANNEL"
+    printf 'LAN_IF=%q\n' "$LAN_IF"
+    printf 'WLAN_IF=%q\n' "$WLAN_IF"
+    printf '# auto: native IPv6 through an NDP proxy for the home /64 when there is one, else NAT66\n'
+    printf 'IPV6_UPSTREAM=%q\n' "$IPV6_UPSTREAM"
+  } >"$CONF_DIR/natlab.conf"
+  chmod 0644 "$CONF_DIR/natlab.conf"
+}
+
+write_mode() {
+  {
+    printf 'IPV4=%q\n' "$IPV4"
+    printf 'IPV6=%q\n' "$IPV6"
+    printf 'NAT64=%q\n' "$NAT64"
+    printf 'IMPAIR_DELAY=%q\n' "$IMPAIR_DELAY"
+    printf 'IMPAIR_LOSS=%q\n' "$IMPAIR_LOSS"
+  } >"$CONF_DIR/mode.env"
+}
+
+# Writes the file only when its content differs; returns 0 when it changed.
+write_if_changed() {
+  local path=$1 content=$2 mode=${3:-0644}
+  if [[ -f $path ]] && [[ "$(cat "$path")" == "$content" ]]; then
+    return 1
+  fi
+  printf '%s\n' "$content" >"$path"
+  chmod "$mode" "$path"
+  return 0
+}
+
+# The home network's /64, from a stable global address on the uplink, or nothing.
+upstream_prefix() {
+  local addr
+  addr=$(ip -6 -o addr show dev "$LAN_IF" scope global 2>/dev/null | grep -v -e temporary -e deprecated | awk '{print $4}' | grep -v -i '^f[cd]' | head -n1 || true)
+  [[ -n $addr ]] || return 0
+  python3 -c 'import ipaddress, sys
+n = ipaddress.ip_interface(sys.argv[1]).network
+if n.prefixlen > 64:
+    n = n.supernet(new_prefix=64)
+print(n if n.prefixlen == 64 else "")' "$addr"
+}
+
+# Sets V6_UPSTREAM_IN_USE (ndp-proxy or nat66) and V6_PREFIX.
+resolve_v6_upstream() {
+  local wait_secs=${1:-0} prefix=""
+  V6_UPSTREAM_IN_USE=nat66
+  V6_PREFIX=$NAT66_PREFIX
+  [[ $IPV6_UPSTREAM == nat66 ]] && return 0
+  local i
+  for ((i = 0; i <= wait_secs; i += 2)); do
+    prefix=$(upstream_prefix)
+    [[ -n $prefix ]] && break
+    ((wait_secs > 0)) && sleep 2
+  done
+  if [[ -n $prefix ]]; then
+    V6_UPSTREAM_IN_USE=ndp-proxy
+    V6_PREFIX=$prefix
+  else
+    warn "no global IPv6 /64 on $LAN_IF: the lab's IPv6 is NAT66, not native"
+  fi
+}
+
+gen_hostapd() {
+  local pass
+  pass=$(cat "$CONF_DIR/passphrase")
+  cat <<EOF
+interface=$WLAN_IF
+bridge=$LAB_IF
+driver=nl80211
+ssid=$SSID
+country_code=$COUNTRY
+ieee80211d=1
+hw_mode=g
+channel=$CHANNEL
+ieee80211n=1
+wmm_enabled=1
+auth_algs=1
+wpa=2
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+wpa_passphrase=$pass
+EOF
+}
+
+gen_dnsmasq() {
+  cat <<EOF
+# DHCPv4 only: DNS is Unbound, IPv6 router advertisements are radvd.
+port=0
+interface=$LAB_IF
+bind-interfaces
+dhcp-authoritative
+dhcp-range=$V4_POOL_START,$V4_POOL_END,255.255.255.0,10m
+dhcp-option=option:router,$V4_ADDR
+dhcp-option=option:dns-server,$V4_ADDR
+dhcp-leasefile=$STATE_DIR/dnsmasq.leases
+EOF
+}
+
+gen_unbound() {
+  local modules="iterator"
+  [[ $NAT64 == on ]] && modules="dns64 iterator"
+  cat <<EOF
+server:
+    interface: $V4_ADDR
+    interface: $ULA_ADDR
+    ip-freebind: yes
+    access-control: $V4_NET allow
+    # Clients query from their global or NAT66 address, which can change with the home prefix.
+    access-control: ::/0 allow
+    do-ip4: yes
+    do-ip6: yes
+    chroot: ""
+    directory: "$CONF_DIR"
+    use-syslog: yes
+    module-config: "$modules"
+    dns64-prefix: $NAT64_PREFIX
+remote-control:
+    control-enable: no
+EOF
+}
+
+gen_radvd() {
+  local with_pref64=$1
+  cat <<EOF
+interface $LAB_IF {
+    AdvSendAdvert on;
+    MinRtrAdvInterval 3;
+    MaxRtrAdvInterval 10;
+    AdvDefaultLifetime 30;
+    prefix $V6_PREFIX {
+        # Off-link: clients send everything through the Pi, including other home addresses.
+        AdvOnLink off;
+        AdvAutonomous on;
+        AdvValidLifetime 600;
+        AdvPreferredLifetime 300;
+        DeprecatePrefix on;
+    };
+EOF
+  # With native addresses, devices also get a lab ULA, so they reach the lab's DNS server (on that
+  # ULA) from an address the Pi routes to the lab side, before the NDP proxy has found them.
+  if [[ $V6_UPSTREAM_IN_USE == ndp-proxy ]]; then
+    cat <<EOF
+    prefix $ULA_NET {
+        AdvOnLink on;
+        AdvAutonomous on;
+        AdvValidLifetime 600;
+        AdvPreferredLifetime 300;
+        DeprecatePrefix on;
+    };
+EOF
+  fi
+  cat <<EOF
+    RDNSS $ULA_ADDR {
+        AdvRDNSSLifetime 20;
+    };
+EOF
+  if [[ $with_pref64 == 1 ]]; then
+    cat <<EOF
+    nat64prefix $NAT64_PREFIX {
+    };
+EOF
+  fi
+  echo "};"
+}
+
+# The NDP (Neighbor Discovery Protocol) proxy for native IPv6. Lab devices take addresses from the
+# home /64, so the home router looks for them on the uplink. This daemon watches the lab bridge for
+# addresses in the /64 (duplicate address detection, neighbour advertisements, and any packet a lab
+# device sends) and keeps a kernel proxy entry on the uplink for each, so the kernel answers the
+# router at once. Entries not seen for 15 minutes are removed. (ndppd 0.2.4, as Debian ships it,
+# drops the answer from a new device, leaving it unreachable for 30 s or more.)
+gen_ndp_proxy() {
+  cat <<'EOF'
+"""natlab NDP proxy: kernel proxy entries on the uplink for lab devices' addresses in the home /64.
+
+Usage: ndp-proxy.py <prefix> <uplink> <lab bridge>
+"""
+import ipaddress
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+ETH_P_IPV6 = 0x86DD
+PACKET_OUTGOING = 4
+EXPIRE_SECS = 900
+SWEEP_SECS = 30
+
+
+def ip6(*args):
+    return subprocess.run(["ip", "-6", *args], check=False, capture_output=True, text=True).stdout
+
+
+def proxied(uplink, prefix):
+    out = []
+    for line in ip6("neigh", "show", "proxy", "dev", uplink).splitlines():
+        try:
+            addr = ipaddress.IPv6Address(line.split()[0])
+        except (ValueError, IndexError):
+            continue
+        if addr in prefix:
+            out.append(addr)
+    return out
+
+
+def main():
+    prefix = ipaddress.IPv6Network(sys.argv[1])
+    uplink, lab = sys.argv[2], sys.argv[3]
+    for addr in proxied(uplink, prefix):
+        ip6("neigh", "del", "proxy", str(addr), "dev", uplink)
+
+    def stop(*_):
+        for addr in proxied(uplink, prefix):
+            ip6("neigh", "del", "proxy", str(addr), "dev", uplink)
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_IPV6))
+    sock.bind((lab, 0))
+    sock.settimeout(SWEEP_SECS)
+    seen = {}
+    last_sweep = time.monotonic()
+    print(f"proxying {prefix} on {uplink} for devices on {lab}", flush=True)
+    while True:
+        try:
+            frame, meta = sock.recvfrom(2048)
+        except socket.timeout:
+            frame, meta = b"", None
+        now = time.monotonic()
+        # Only frames from lab devices: the Pi's own (outgoing) frames could name home addresses.
+        if len(frame) >= 54 and meta is not None and meta[2] != PACKET_OUTGOING:
+            packet = frame[14:]
+            candidates = [packet[8:24]]
+            # A neighbour solicitation (including duplicate address detection, from ::) or
+            # advertisement names its target address.
+            if packet[6] == 58 and len(packet) >= 64 and packet[40] in (135, 136):
+                candidates.append(packet[48:64])
+            for raw in candidates:
+                addr = ipaddress.IPv6Address(raw)
+                if addr in prefix:
+                    if addr not in seen:
+                        ip6("neigh", "replace", "proxy", str(addr), "dev", uplink)
+                        print(f"proxy {addr}", flush=True)
+                    seen[addr] = now
+        if now - last_sweep >= SWEEP_SECS:
+            last_sweep = now
+            for addr, last in list(seen.items()):
+                if now - last > EXPIRE_SECS:
+                    ip6("neigh", "del", "proxy", str(addr), "dev", uplink)
+                    del seen[addr]
+                    print(f"expired {addr}", flush=True)
+
+
+main()
+EOF
+}
+
+gen_tayga() {
+  cat <<EOF
+tun-device nat64
+ipv4-addr $TAYGA_V4
+ipv6-addr $TAYGA_V6
+prefix $NAT64_PREFIX
+dynamic-pool $NAT64_POOL
+data-dir $STATE_DIR/tayga
+EOF
+}
+
+gen_nft() {
+  local from_lab="" to_lab="" masq_opt=""
+  case $IPV4 in
+    blocked | none)
+      from_lab+="        meta nfproto ipv4 counter drop"$'\n'
+      to_lab+="        meta nfproto ipv4 counter drop"$'\n'
+      ;;
+    symmetric) masq_opt=" fully-random" ;;
+  esac
+  case $IPV6 in
+    blocked | none)
+      from_lab+="        meta nfproto ipv6 counter drop"$'\n'
+      to_lab+="        meta nfproto ipv6 counter drop"$'\n'
+      ;;
+  esac
+  [[ $NAT64 == on ]] || from_lab+="        ip6 daddr $NAT64_PREFIX counter drop"$'\n'
+  from_lab+="        meta nfproto ipv4 counter accept"$'\n'
+  to_lab+="        ct state established,related meta nfproto ipv4 counter accept"$'\n'
+  to_lab+="        ct state established,related meta nfproto ipv6 counter accept"$'\n'
+  to_lab+="        meta nfproto ipv4 counter drop"$'\n'
+  if [[ $IPV6 == firewalled ]]; then
+    to_lab+="        meta nfproto ipv6 counter drop"$'\n'
+  fi
+  local nat66=""
+  if [[ $V6_UPSTREAM_IN_USE == nat66 ]]; then
+    nat66="        oifname \"$LAN_IF\" ip6 saddr $NAT66_PREFIX counter masquerade"
+  fi
+  cat <<EOF
+table inet natlab {
+}
+delete table inet natlab
+table inet natlab {
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        iifname "$LAB_IF" jump from_lab
+        oifname "$LAB_IF" jump to_lab
+    }
+    chain from_lab {
+${from_lab}        counter accept
+    }
+    chain to_lab {
+${to_lab}        counter accept
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "$LAN_IF" ip saddr $V4_NET counter masquerade$masq_opt
+        oifname "$LAN_IF" ip saddr $NAT64_POOL counter masquerade
+$nat66
+    }
+}
+EOF
+}
+
+# Starts, reloads, restarts or stops a unit to match what the mode wants.
+svc() {
+  local unit=$1 want=$2 changed=$3 how=${4:-restart}
+  if [[ $want == 1 ]]; then
+    if systemctl is-active --quiet "$unit"; then
+      if [[ $changed == 1 ]]; then systemctl "$how" "$unit"; fi
+    else
+      systemctl start "$unit"
+    fi
+  else
+    systemctl stop "$unit" 2>/dev/null || true
+  fi
+}
+
+clear_lab_rules() {
+  while ip -6 rule del priority "$LAB_RULE_PRIORITY" 2>/dev/null; do :; done
+  ip -6 route flush table "$LAB_TABLE" 2>/dev/null || true
+}
+
+link_up() { [[ $(ip -o link show dev "$1" 2>/dev/null || true) == *LOWER_UP* ]]; }
+
+wait_link_up() {
+  local i
+  for ((i = 0; i < 20; i++)); do
+    link_up "$LAB_IF" && return 0
+    sleep 0.5
+  done
+  warn "$LAB_IF did not come up; is the access point running? (journalctl -u natlab-hostapd)"
+}
+
+# The lab bridge. Multicast snooping is off so neighbour discovery and router advertisements
+# reach every device. Addresses survive the bridge going down when its last port does.
+ensure_bridge() {
+  if ! ip link show dev "$LAB_IF" >/dev/null 2>&1; then
+    ip link add "$LAB_IF" type bridge
+  fi
+  ip link set dev "$LAB_IF" type bridge mcast_snooping 0
+  sysctl -q -w "net.ipv6.conf.$LAB_IF.keep_addr_on_down=1"
+  ip link set dev "$LAB_IF" up
+  # Earlier versions put the lab's addresses on the Wi-Fi interface itself.
+  ip addr flush dev "$WLAN_IF" scope global 2>/dev/null || true
+}
+
+cmd_apply() {
+  need_root
+  local wait_secs=0
+  [[ ${1:-} == --wait ]] && wait_secs=60
+  load_conf
+  mkdir -p "$RUN_DIR" "$STATE_DIR/tayga"
+  sysctl -q -e -p "$SYSCTL_CONF"
+  ensure_bridge
+
+  local changed
+  changed=0
+  write_if_changed "$CONF_DIR/hostapd.conf" "$(gen_hostapd)" 0600 && changed=1
+  svc natlab-hostapd 1 "$changed"
+  wait_link_up
+  ip addr replace "$V4_ADDR/24" dev "$LAB_IF"
+  ip -6 addr replace "$ULA_ADDR/64" dev "$LAB_IF" nodad
+
+  resolve_v6_upstream "$wait_secs"
+  local prev_prefix=""
+  [[ -f $RUN_DIR/prefix ]] && prev_prefix=$(cat "$RUN_DIR/prefix")
+  local p d
+  for p in "$prev_prefix" "$V6_PREFIX"; do
+    [[ -n $p ]] || continue
+    for d in "$LAB_IF" "$WLAN_IF"; do ip -6 route del "$p" dev "$d" 2>/dev/null || true; done
+  done
+  clear_lab_rules
+  if [[ $V6_UPSTREAM_IN_USE == nat66 ]]; then
+    ip -6 route replace "$V6_PREFIX" dev "$LAB_IF" metric 50
+  else
+    # The home /64 is on the uplink too, so it can't simply be routed to the lab side: the Pi
+    # would then send its own replies to home hosts (such as an SSH session) into the lab. Traffic
+    # the Pi forwards for the /64 is for a lab device: from the uplink (the NDP proxy answered), from
+    # NAT64 (tayga's replies) or from another lab device. Rules send just that to the lab; the
+    # Pi's own traffic uses the main table. A rule may name nat64 before tayga creates it.
+    ip -6 route replace "$V6_PREFIX" dev "$LAB_IF" table "$LAB_TABLE"
+    local from
+    for from in "$LAN_IF" nat64 "$LAB_IF"; do
+      ip -6 rule add priority "$LAB_RULE_PRIORITY" iif "$from" to "$V6_PREFIX" lookup "$LAB_TABLE"
+    done
+  fi
+  echo "$V6_PREFIX" >"$RUN_DIR/prefix"
+  echo "$V6_UPSTREAM_IN_USE" >"$RUN_DIR/upstream"
+
+  local rules
+  rules=$(gen_nft)
+  printf '%s\n' "$rules" >"$RUN_DIR/natlab.nft"
+  nft -f "$RUN_DIR/natlab.nft"
+
+  changed=0
+  write_if_changed "$CONF_DIR/dnsmasq.conf" "$(gen_dnsmasq)" && changed=1
+  svc natlab-dhcp "$([[ $IPV4 == none ]] && echo 0 || echo 1)" "$changed"
+
+  changed=0
+  write_if_changed "$CONF_DIR/unbound.conf" "$(gen_unbound)" && changed=1
+  if have unbound-checkconf; then
+    unbound-checkconf "$CONF_DIR/unbound.conf" >/dev/null || die "the generated unbound.conf is invalid"
+  fi
+  svc natlab-dns 1 "$changed" reload
+
+  local want_tayga=0
+  if [[ $NAT64 == on ]]; then
+    if have tayga; then want_tayga=1; else warn "tayga is not installed: NAT64 is off"; fi
+  fi
+  changed=0
+  write_if_changed "$CONF_DIR/tayga.conf" "$(gen_tayga)" && changed=1
+  svc natlab-tayga "$want_tayga" "$changed"
+
+  # PREF64 (RFC 8781) needs a recent radvd; without it, clients still find the prefix by DNS64.
+  local pref64=0 radvd_conf
+  if [[ $want_tayga == 1 ]]; then
+    pref64=1
+    radvd_conf=$(gen_radvd 1)
+    printf '%s\n' "$radvd_conf" >"$RUN_DIR/radvd-test.conf"
+    if ! radvd --configtest -C "$RUN_DIR/radvd-test.conf" >/dev/null 2>&1; then
+      pref64=0
+      warn "this radvd can't send PREF64; clients learn the NAT64 prefix from DNS64 instead"
+    fi
+  fi
+  changed=0
+  write_if_changed "$CONF_DIR/radvd.conf" "$(gen_radvd "$pref64")" && changed=1
+  svc natlab-radvd "$([[ $IPV6 == none ]] && echo 0 || echo 1)" "$changed" reload
+
+  local want_ndp=0
+  [[ $V6_UPSTREAM_IN_USE == ndp-proxy && $IPV6 != none ]] && want_ndp=1
+  sysctl -q -w "net.ipv6.conf.$LAN_IF.proxy_ndp=$want_ndp"
+  changed=0
+  write_if_changed "$STATE_DIR/ndp-proxy.py" "$(gen_ndp_proxy)" && changed=1
+  [[ $prev_prefix != "$V6_PREFIX" ]] && changed=1
+  svc natlab-ndp "$want_ndp" "$changed"
+
+  apply_impair
+}
+
+apply_impair() {
+  if [[ -n $IMPAIR_DELAY || -n $IMPAIR_LOSS ]]; then
+    local args=()
+    [[ -n $IMPAIR_DELAY ]] && args+=(delay "${IMPAIR_DELAY}ms")
+    [[ -n $IMPAIR_LOSS ]] && args+=(loss "${IMPAIR_LOSS}%")
+    tc qdisc replace dev "$LAB_IF" root netem "${args[@]}" || warn "tc netem failed: no impairment"
+  else
+    tc qdisc del dev "$LAB_IF" root 2>/dev/null || true
+  fi
+}
+
+check_choice() {
+  local name=$1 value=$2
+  shift 2
+  local c
+  for c in "$@"; do [[ $value == "$c" ]] && return 0; done
+  die "--$name must be one of: $*"
+}
+
+cmd_mode() {
+  need_root
+  load_conf
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --ipv4) check_choice ipv4 "${2:-}" home symmetric blocked none; IPV4=$2; shift 2 ;;
+      --ipv6) check_choice ipv6 "${2:-}" open firewalled blocked none; IPV6=$2; shift 2 ;;
+      --nat64) check_choice nat64 "${2:-}" on off; NAT64=$2; shift 2 ;;
+      *) usage 1 ;;
+    esac
+  done
+  write_mode
+  cmd_apply
+  cmd_status
+}
+
+preset_values() {
+  case $1 in
+    dual) IPV4=home IPV6=open NAT64=off ;;
+    v4only) IPV4=home IPV6=none NAT64=off ;;
+    v6only) IPV4=none IPV6=open NAT64=off ;;
+    nat64) IPV4=none IPV6=open NAT64=on ;;
+    symmetric) IPV4=symmetric IPV6=none NAT64=off ;;
+    *) die "presets: dual v4only v6only nat64 symmetric" ;;
+  esac
+}
+
+cmd_preset() {
+  need_root
+  [[ $# -eq 1 ]] || usage 1
+  load_conf
+  preset_values "$1"
+  write_mode
+  cmd_apply
+  cmd_status
+}
+
+cmd_impair() {
+  need_root
+  load_conf
+  if [[ ${1:-} == off ]]; then
+    IMPAIR_DELAY="" IMPAIR_LOSS=""
+  else
+    IMPAIR_DELAY="" IMPAIR_LOSS=""
+    while [[ $# -gt 0 ]]; do
+      case $1 in
+        --delay) [[ ${2:-} =~ ^[0-9]+$ ]] || die "--delay takes milliseconds"; IMPAIR_DELAY=$2; shift 2 ;;
+        --loss) [[ ${2:-} =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--loss takes a percentage"; IMPAIR_LOSS=$2; shift 2 ;;
+        *) usage 1 ;;
+      esac
+    done
+    [[ -n $IMPAIR_DELAY || -n $IMPAIR_LOSS ]] || usage 1
+  fi
+  write_mode
+  apply_impair
+  cmd_status
+}
+
+expected() {
+  case $IPV4 in
+    home) echo "  IPv4: behind the Pi's NAT and the home NAT: port-restricted cone, or stricter if the home NAT is" ;;
+    symmetric) echo "  IPv4: symmetric NAT" ;;
+    blocked) echo "  IPv4: an address, but no route (no connection)" ;;
+    none) echo "  IPv4: none (no DHCP; a device that already has a lease keeps it until it expires, 10 minutes)" ;;
+  esac
+  local upstream
+  upstream=$(cat "$RUN_DIR/upstream" 2>/dev/null || echo unknown)
+  case $IPV6 in
+    open | firewalled)
+      if [[ $upstream == nat66 ]]; then
+        echo "  IPv6: behind NAT66 (no native IPv6 on the uplink), not open"
+      elif [[ $IPV6 == open ]]; then
+        echo "  IPv6: native; the lab allows inbound, but the home router's IPv6 firewall still applies"
+      else
+        echo "  IPv6: native, behind a stateful firewall"
+      fi
+      ;;
+    blocked) echo "  IPv6: an address, but no route (no connection)" ;;
+    none) echo "  IPv6: none (no router advertisements; addresses are withdrawn)" ;;
+  esac
+  [[ $NAT64 == on ]] && echo "  NAT64: on, $NAT64_PREFIX, with DNS64"
+  if [[ -n $IMPAIR_DELAY || -n $IMPAIR_LOSS ]]; then
+    echo "  Impairment (towards the device): delay ${IMPAIR_DELAY:-0}ms, loss ${IMPAIR_LOSS:-0}%"
+  fi
+  return 0
+}
+
+cmd_status() {
+  load_conf
+  echo "Wi-Fi: $SSID on $WLAN_IF, bridged to $LAB_IF (uplink $LAN_IF)"
+  echo "Mode: ipv4=$IPV4 ipv6=$IPV6 nat64=$NAT64"
+  echo "IPv6 upstream: $(cat "$RUN_DIR/upstream" 2>/dev/null || echo unknown), prefix $(cat "$RUN_DIR/prefix" 2>/dev/null || echo none)"
+  echo "Expected:"
+  expected
+  echo "Services:"
+  local u
+  for u in "${UNITS[@]}"; do
+    printf '  %-16s %s\n' "$u" "$(systemctl is-active "$u" 2>/dev/null || true)"
+  done
+  echo "Devices:"
+  if [[ -f $STATE_DIR/dnsmasq.leases ]]; then
+    awk '{printf "  %s %s %s\n", $3, $2, $4}' "$STATE_DIR/dnsmasq.leases"
+  fi
+  ip -6 neigh show dev "$LAB_IF" 2>/dev/null | grep -v -e FAILED -e '^fe80' | awk '{printf "  %s %s\n", $1, $3}' || true
+}
+
+# Everything useful for working out why a device gets no connection, in one read-only report.
+cmd_diag() {
+  need_root
+  load_conf
+  echo "=== sysctl"
+  sysctl net.ipv4.ip_forward net.ipv6.conf.all.forwarding "net.ipv6.conf.$LAN_IF.accept_ra" "net.ipv4.conf.all.rp_filter" "net.ipv4.conf.$LAN_IF.rp_filter" "net.ipv4.conf.$LAB_IF.rp_filter"
+  echo "=== links"
+  ip -d link show dev "$LAN_IF" | head -n 3
+  ip -d link show dev "$LAB_IF" | head -n 3
+  bridge link show
+  echo "=== nftables (all tables)"
+  nft list tables
+  nft list table inet natlab
+  echo "=== IPv4 routes"
+  ip route
+  echo "=== IPv6 routes"
+  ip -6 route
+  echo "=== IPv6 rules and lab table"
+  ip -6 rule
+  ip -6 route show table "$LAB_TABLE"
+  echo "=== IPv6 neighbours on $LAB_IF"
+  ip -6 neigh show dev "$LAB_IF"
+  echo "=== DHCP leases"
+  cat "$STATE_DIR/dnsmasq.leases" 2>/dev/null || true
+  echo "=== NDP proxy entries on $LAN_IF"
+  ip -6 neigh show proxy dev "$LAN_IF"
+  echo "=== recent logs"
+  journalctl -b --no-pager -u natlab-hostapd -u natlab-ndp -u natlab-radvd -u natlab-dns -u natlab-tayga -n 40
+}
+
+# Prints packets on the uplink, the lab bridge, the Wi-Fi alone, or the uplink and the bridge, for
+# a while. The default filter shows IPv6 neighbour discovery and router advertisements, plus IPv6
+# to or from the lab's addresses.
+cmd_capture() {
+  need_root
+  load_conf
+  have tcpdump || die "tcpdump is not installed: run install again"
+  local secs=20 which=both
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --seconds) [[ ${2:-} =~ ^[0-9]+$ ]] || die "--seconds takes a number"; secs=$2; shift 2 ;;
+      --if) check_choice if "${2:-}" lan lab wlan nat64 both; which=$2; shift 2 ;;
+      *) break ;;
+    esac
+  done
+  local filter="$*"
+  if [[ -z $filter ]]; then
+    filter="icmp6 and (ip6[40] >= 133 and ip6[40] <= 136)"
+    local prefix
+    prefix=$(cat "$RUN_DIR/prefix" 2>/dev/null || true)
+    [[ -n $prefix ]] && filter="($filter) or (ip6 net $prefix and not icmp6)"
+  fi
+  local ifs=()
+  case $which in
+    lan) ifs=("$LAN_IF") ;;
+    lab) ifs=("$LAB_IF") ;;
+    wlan) ifs=("$WLAN_IF") ;;
+    nat64) ifs=(nat64) ;;
+    both) ifs=("$LAN_IF" "$LAB_IF") ;;
+  esac
+  local i pids=()
+  for i in "${ifs[@]}"; do
+    timeout "$secs" tcpdump -l -n -i "$i" "$filter" 2>/dev/null | sed -u "s/^/$i /" &
+    pids+=($!)
+  done
+  wait "${pids[@]}" || true
+}
+
+# --- selftest ------------------------------------------------------------------------------------
+#
+# A virtual client in a network namespace, on a veth pair whose other end is a port of the lab
+# bridge, so it gets DHCP, router advertisements, DNS and forwarding exactly as a Wi-Fi device does.
+# selftest puts the lab through each mode, has the client join afresh, checks what it gets, and
+# then restores the mode the lab was in.
+
+nsx() { ip netns exec "$TEST_NS" "$@"; }
+
+SELFTEST_SAVED_MODE=""
+SELFTEST_PASSES=0
+SELFTEST_FAILS=0
+
+selftest_files() {
+  # udhcpc runs its hook with a minimal PATH, so the hook names ip by its full path. The hook lives
+  # in the state directory because /run is mounted noexec.
+  local ip_bin
+  ip_bin=$(command -v ip)
+  cat >"$STATE_DIR/udhcpc.sh" <<EOF
+#!/bin/sh
+# udhcpc hook for natlab selftest: configures only the test interface, never /etc/resolv.conf.
+case "\$1" in
+  deconfig) $ip_bin -4 addr flush dev "\$interface"; $ip_bin link set "\$interface" up ;;
+  bound | renew)
+    $ip_bin -4 addr flush dev "\$interface"
+    $ip_bin -4 addr add "\$ip/\${mask:-24}" dev "\$interface"
+    for r in \$router; do $ip_bin -4 route replace default via "\$r" dev "\$interface"; break; done
+    ;;
+esac
+exit 0
+EOF
+  chmod 0755 "$STATE_DIR/udhcpc.sh"
+
+  cat >"$RUN_DIR/selftest.py" <<'EOF'
+"""natlab selftest helper: DNS lookups against a given server, and STUN mapped addresses."""
+import os
+import random
+import socket
+import struct
+import sys
+
+STUN_SERVERS = [("stun.l.google.com", 19302), ("stun.cloudflare.com", 3478)]
+
+
+def skip_name(data, off):
+    while True:
+        length = data[off]
+        if length == 0:
+            return off + 1
+        if length & 0xC0 == 0xC0:
+            return off + 2
+        off += length + 1
+
+
+def dns(server, name, qtype):
+    rtype_wanted = {"A": 1, "AAAA": 28}[qtype]
+    qid = random.randint(0, 65535)
+    question = b"".join(bytes([len(p)]) + p.encode() for p in name.rstrip(".").split("."))
+    query = struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0) + question + b"\0" + struct.pack(">HH", rtype_wanted, 1)
+    family = socket.AF_INET6 if ":" in server else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    sock.settimeout(4)
+    sock.sendto(query, (server, 53))
+    data, _ = sock.recvfrom(4096)
+    answers = struct.unpack(">H", data[6:8])[0]
+    off = skip_name(data, 12) + 4
+    out = []
+    for _ in range(answers):
+        off = skip_name(data, off)
+        rtype, _, _, rdlen = struct.unpack(">HHIH", data[off:off + 10])
+        off += 10
+        rdata = data[off:off + rdlen]
+        off += rdlen
+        if rtype == 1 and rdlen == 4:
+            out.append(socket.inet_ntop(socket.AF_INET, rdata))
+        elif rtype == 28 and rdlen == 16:
+            out.append(socket.inet_ntop(socket.AF_INET6, rdata))
+    return out
+
+
+def stun(sock, addr):
+    tid = os.urandom(12)
+    sock.sendto(struct.pack(">HHI", 1, 0, 0x2112A442) + tid, addr)
+    while True:
+        data, _ = sock.recvfrom(2048)
+        if data[8:20] == tid:
+            break
+    off, end = 20, 20 + struct.unpack(">H", data[2:4])[0]
+    mapped = None
+    while off + 4 <= end:
+        atype, alen = struct.unpack(">HH", data[off:off + 4])
+        value = data[off + 4:off + 4 + alen]
+        if atype in (0x0001, 0x0020):
+            family = value[1]
+            port = struct.unpack(">H", value[2:4])[0]
+            raw = value[4:4 + (4 if family == 1 else 16)]
+            if atype == 0x0020:
+                port ^= 0x2112
+                key = struct.pack(">I", 0x2112A442) + tid
+                raw = bytes(b ^ key[i] for i, b in enumerate(raw))
+            mapped = (socket.inet_ntop(socket.AF_INET if family == 1 else socket.AF_INET6, raw), port)
+            if atype == 0x0020:
+                return mapped
+        off += 4 + alen + ((4 - alen % 4) % 4)
+    return mapped
+
+
+def main():
+    if sys.argv[1] == "dns":
+        answers = dns(sys.argv[2], sys.argv[3], sys.argv[4])
+        print("\n".join(answers))
+        return 0 if answers else 1
+    if sys.argv[1] == "stun":
+        family = socket.AF_INET6 if sys.argv[2] == "6" else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_DGRAM)
+        sock.settimeout(3)
+        sock.bind(("", 0))
+        results = 0
+        for host, port in STUN_SERVERS:
+            try:
+                addrs = dns(sys.argv[3], host, "AAAA" if family == socket.AF_INET6 else "A")
+                mapped = stun(sock, (addrs[0], port))
+            except (OSError, IndexError):
+                continue
+            if mapped:
+                print(mapped[0], mapped[1])
+                results += 1
+        return 0 if results == len(STUN_SERVERS) else 1
+    return 2
+
+
+sys.exit(main())
+EOF
+}
+
+selftest_setup() {
+  selftest_teardown
+  selftest_files
+  ip netns add "$TEST_NS"
+  ip link add "$TEST_HOST_IF" type veth peer name "$TEST_IF" netns "$TEST_NS"
+  ip link set dev "$TEST_HOST_IF" master "$LAB_IF" up
+  nsx ip link set lo up
+  nsx sysctl -q -w net.ipv6.conf.all.forwarding=0 "net.ipv6.conf.$TEST_IF.accept_ra=1" "net.ipv6.conf.$TEST_IF.use_tempaddr=0"
+}
+
+selftest_teardown() {
+  ip netns del "$TEST_NS" 2>/dev/null || true
+  ip link del "$TEST_HOST_IF" 2>/dev/null || true
+}
+
+selftest_restore() {
+  selftest_teardown
+  if [[ -n $SELFTEST_SAVED_MODE ]]; then
+    printf '%s\n' "$SELFTEST_SAVED_MODE" >"$CONF_DIR/mode.env"
+    SELFTEST_SAVED_MODE=""
+    cmd_apply >/dev/null || warn "could not restore the lab's mode: run sudo natlab apply"
+  fi
+}
+
+# Switches the lab to a mode, quietly.
+selftest_mode() {
+  IPV4=$1 IPV6=$2 NAT64=$3 IMPAIR_DELAY=${4:-} IMPAIR_LOSS=""
+  write_mode
+  cmd_apply >/dev/null
+}
+
+# The client leaves and joins again: addresses dropped, DHCP tried, router advertisements awaited.
+TEST_LEASE=0
+TEST_V6_ADDR=""
+selftest_rejoin() {
+  nsx ip link set dev "$TEST_IF" down
+  nsx ip -4 addr flush dev "$TEST_IF"
+  nsx ip -6 addr flush dev "$TEST_IF" scope global
+  nsx ip link set dev "$TEST_IF" up
+  TEST_LEASE=0
+  if nsx udhcpc -i "$TEST_IF" -n -q -f -t 3 -T 2 -s "$STATE_DIR/udhcpc.sh" >/dev/null 2>&1; then
+    TEST_LEASE=1
+  fi
+  local head i
+  head=$(cat "$RUN_DIR/prefix")
+  head=${head%%::*}
+  TEST_V6_ADDR=""
+  for ((i = 0; i < 10; i++)); do
+    # Only an address that has finished duplicate address detection (not tentative) is usable.
+    TEST_V6_ADDR=$(nsx ip -6 -o addr show dev "$TEST_IF" scope global 2>/dev/null | grep -v tentative | awk '{print $4}' | cut -d/ -f1 | grep "^$head:" | head -n1 || true)
+    [[ -n $TEST_V6_ADDR ]] && break
+    sleep 1
+  done
+  # A new address is reachable from outside only once the home router has found it through the
+  # NDP proxy, which can take a while. Wait up to 30 s for a first IPv6 reply, and report how long.
+  TEST_V6_FIRST_REPLY=""
+  if [[ -n $TEST_V6_ADDR && ($IPV6 == open || $IPV6 == firewalled) ]]; then
+    local start=$SECONDS
+    while ((SECONDS - start < 30)); do
+      if nsx ping -6 -c 1 -W 1 -q 2606:4700:4700::1111 >/dev/null 2>&1; then
+        TEST_V6_FIRST_REPLY=$((SECONDS - start))
+        break
+      fi
+    done
+    echo "    IPv6 first reply after ${TEST_V6_FIRST_REPLY:-more than 30 } s"
+  fi
+  selftest_show_client
+}
+
+result() {
+  local ok=$1 name=$2
+  if [[ $ok == 1 ]]; then
+    echo "  pass  $name"
+    SELFTEST_PASSES=$((SELFTEST_PASSES + 1))
+  else
+    echo "  FAIL  $name"
+    SELFTEST_FAILS=$((SELFTEST_FAILS + 1))
+  fi
+}
+
+# expect <1|0> <name> <command...>: the command should succeed (1) or fail (0). With --verbose,
+# a failing check prints the command's output.
+SELFTEST_VERBOSE=0
+expect() {
+  local want=$1 name=$2 got=0 out
+  shift 2
+  if out=$("$@" 2>&1); then got=1; fi
+  if [[ $got == "$want" ]]; then
+    result 1 "$name"
+  else
+    result 0 "$name"
+    if [[ $SELFTEST_VERBOSE == 1 ]]; then
+      echo "        \$ $*"
+      printf '        %s\n' "${out//$'\n'/$'\n'        }"
+    fi
+  fi
+}
+
+# The client's state, for --verbose.
+selftest_show_client() {
+  [[ $SELFTEST_VERBOSE == 1 ]] || return 0
+  echo "    client: lease=$TEST_LEASE"
+  nsx ip -br addr show dev "$TEST_IF" | sed 's/^/      /'
+  nsx ip route | sed 's/^/      route4 /'
+  nsx ip -6 route | grep -v '^fe80' | sed 's/^/      route6 /' || true
+}
+
+has_v4_addr() { [[ $(nsx ip -4 -o addr show dev "$TEST_IF" scope global 2>/dev/null || true) == *inet* ]]; }
+v6_addr_present() { [[ -n $TEST_V6_ADDR && $(nsx ip -6 -o addr show dev "$TEST_IF" 2>/dev/null || true) == *"$TEST_V6_ADDR/"* ]]; }
+# Up to 4 echoes, passing on the first reply: the first packets to a new client can be lost while
+# the NDP proxy and the home router find it.
+ping_any() {
+  local out
+  out=$(nsx ping "$1" -c 4 -W 2 -w 8 -q "$2" 2>&1 || true)
+  echo "$out"
+  [[ $out =~ \ [1-9][0-9]*\ received ]]
+}
+ping4() { ping_any -4 1.1.1.1; }
+ping6() { ping_any -6 2606:4700:4700::1111; }
+ping_nat64() { ping_any -6 64:ff9b::101:101; }
+helper() { nsx python3 -I "$RUN_DIR/selftest.py" "$@"; }
+dns64_synthesises() { [[ $(helper dns "$ULA_ADDR" ipv4only.arpa AAAA 2>/dev/null || true) == 64:ff9b::* ]]; }
+
+# Mapped addresses from two STUN servers through one socket: one distinct port means the mapping
+# doesn't depend on the destination (a cone NAT); two means a symmetric NAT.
+stun_ports() {
+  local out
+  out=$(helper stun "$1" "$2" 2>/dev/null || true)
+  [[ $(wc -l <<<"$out") -eq 2 && -n $out ]] || { echo 0; return; }
+  awk '{print $2}' <<<"$out" | sort -u | wc -l
+}
+stun6_mapped_is_own() {
+  local out
+  out=$(helper stun 6 "$ULA_ADDR" 2>/dev/null || true)
+  [[ -n $TEST_V6_ADDR && $(awk '{print $1}' <<<"$out" | sort -u) == "$TEST_V6_ADDR" ]]
+}
+gateway_rtt_ms() {
+  local out
+  out=$(nsx ping -4 -c 3 -W 2 -q "$V4_ADDR" 2>/dev/null || true)
+  awk -F/ '/^rtt|^round-trip/ {printf "%d", $5}' <<<"$out"
+}
+
+cmd_selftest() {
+  need_root
+  [[ ${1:-} == --verbose ]] && SELFTEST_VERBOSE=1
+  load_conf
+  have udhcpc || die "udhcpc is not installed: run install again"
+  echo "natlab selftest: puts the lab through each mode with a virtual client, then restores the"
+  echo "current mode. Wi-Fi devices on the lab see the same changes while it runs (about 3 minutes)."
+  SELFTEST_SAVED_MODE=$(cat "$CONF_DIR/mode.env")
+  SELFTEST_PASSES=0 SELFTEST_FAILS=0
+  trap selftest_restore EXIT
+  selftest_setup
+
+  local ports
+  echo "dual (IPv4 home, IPv6 open)"
+  selftest_mode home open off
+  selftest_rejoin
+  result "$TEST_LEASE" "DHCPv4 lease"
+  expect 1 "IPv4 reaches the internet" ping4
+  expect 1 "DNS answers over IPv4" helper dns "$V4_ADDR" example.com A
+  result "$([[ -n $TEST_V6_ADDR ]] && echo 1 || echo 0)" "IPv6 address from the lab prefix ($TEST_V6_ADDR)"
+  expect 1 "IPv6 reaches the internet" ping6
+  expect 1 "DNS answers over IPv6" helper dns "$ULA_ADDR" example.com AAAA
+  ports=$(stun_ports 4 "$V4_ADDR")
+  result "$([[ $ports == 1 ]] && echo 1 || echo 0)" "IPv4 STUN: mapping independent of destination (cone)"
+  expect 1 "IPv6 STUN: mapped address is the client's own (no NAT66)" stun6_mapped_is_own
+
+  echo "v4only (IPv4 home, no IPv6)"
+  selftest_mode home none off
+  selftest_rejoin
+  result "$TEST_LEASE" "DHCPv4 lease"
+  expect 1 "IPv4 reaches the internet" ping4
+  result "$([[ -z $TEST_V6_ADDR ]] && echo 1 || echo 0)" "no IPv6 address from the lab prefix"
+  expect 0 "IPv6 does not reach the internet" ping6
+
+  echo "v6only (no IPv4, IPv6 open)"
+  selftest_mode none open off
+  selftest_rejoin
+  result "$([[ $TEST_LEASE == 0 ]] && echo 1 || echo 0)" "no DHCPv4 lease"
+  expect 0 "IPv4 does not reach the internet" ping4
+  expect 1 "IPv6 reaches the internet" ping6
+  expect 0 "NAT64 prefix is not routed" ping_nat64
+
+  echo "nat64 (no IPv4, IPv6 open, NAT64 and DNS64)"
+  selftest_mode none open on
+  selftest_rejoin
+  result "$([[ $TEST_LEASE == 0 ]] && echo 1 || echo 0)" "no DHCPv4 lease"
+  expect 1 "IPv6 reaches the internet" ping6
+  expect 1 "DNS64 synthesises ipv4only.arpa in 64:ff9b::/96" dns64_synthesises
+  expect 1 "an IPv4 host is reachable through NAT64 (64:ff9b::1.1.1.1)" ping_nat64
+  expect 1 "PREF64 is in the router advertisements" grep -q nat64prefix "$CONF_DIR/radvd.conf"
+
+  echo "symmetric (IPv4 symmetric NAT, no IPv6)"
+  selftest_mode symmetric none off
+  selftest_rejoin
+  result "$TEST_LEASE" "DHCPv4 lease"
+  expect 1 "IPv4 reaches the internet" ping4
+  ports=$(stun_ports 4 "$V4_ADDR")
+  result "$([[ $ports == 2 ]] && echo 1 || echo 0)" "IPv4 STUN: a new mapping per destination (symmetric)"
+
+  echo "IPv4 blocked mid-session (IPv6 open)"
+  selftest_mode home open off
+  selftest_rejoin
+  selftest_mode blocked open off
+  expect 1 "the client keeps its IPv4 address" has_v4_addr
+  expect 0 "IPv4 does not reach the internet" ping4
+  expect 1 "IPv6 still reaches the internet" ping6
+
+  echo "IPv6 blocked mid-session (IPv4 home)"
+  selftest_mode home blocked off
+  expect 1 "the client keeps its IPv6 address" v6_addr_present
+  expect 0 "IPv6 does not reach the internet" ping6
+  expect 1 "IPv4 still reaches the internet" ping4
+
+  echo "impairment (300 ms delay towards the client)"
+  selftest_mode home open off
+  local rtt
+  rtt=$(gateway_rtt_ms)
+  result "$([[ -n $rtt && $rtt -lt 100 ]] && echo 1 || echo 0)" "without impairment the gateway answers in under 100 ms (${rtt:-?} ms)"
+  selftest_mode home open off 300
+  rtt=$(gateway_rtt_ms)
+  result "$([[ -n $rtt && $rtt -ge 300 ]] && echo 1 || echo 0)" "with impairment the gateway takes at least 300 ms (${rtt:-?} ms)"
+
+  echo "Not covered: inbound to the client (open or firewalled IPv6), which needs a peer outside the"
+  echo "home network, and anything a real Wi-Fi device does differently from a Linux client."
+  selftest_restore
+  trap - EXIT
+  echo "selftest: $SELFTEST_PASSES passed, $SELFTEST_FAILS failed"
+  [[ $SELFTEST_FAILS -eq 0 ]]
+}
+
+cmd_wifi() {
+  need_root
+  load_conf
+  local pass
+  pass=$(cat "$CONF_DIR/passphrase")
+  echo "SSID: $SSID"
+  echo "Passphrase: $pass"
+  if have qrencode; then
+    qrencode -t ansiutf8 "WIFI:T:WPA;S:$SSID;P:$pass;;"
+  fi
+}
+
+missing_effect() {
+  case $1 in
+    tayga) echo "NAT64 will not work" ;;
+    tcpdump) echo "no natlab capture" ;;
+    udhcpc) echo "no natlab selftest" ;;
+    *) echo "no Wi-Fi QR code" ;;
+  esac
+}
+
+installed() { [[ $(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true) == "install ok installed" ]]; }
+
+# Writes a service unit, and notes it in CHANGED_UNITS when its content changed, so install
+# restarts it if it is running.
+CHANGED_UNITS=()
+write_unit() {
+  local name=$1 content=$2
+  if write_if_changed "$UNIT_DIR/$name.service" "$content"; then
+    CHANGED_UNITS+=("$name")
+  fi
+}
+
+write_units() {
+  local ip_bin
+  ip_bin=$(command -v ip)
+  write_if_changed "$UNIT_DIR/natlab-apply.service" "[Unit]
+Description=natlab: apply the lab network mode
+Wants=network-online.target
+After=network-online.target NetworkManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$BIN apply --wait
+
+[Install]
+WantedBy=multi-user.target" || true
+
+  write_unit natlab-hostapd "[Unit]
+Description=natlab: Wi-Fi access point
+
+[Service]
+ExecStartPre=-$(command -v rfkill) unblock wlan
+ExecStart=$(command -v hostapd) $CONF_DIR/hostapd.conf
+Restart=on-failure" || true
+
+  write_unit natlab-dhcp "[Unit]
+Description=natlab: DHCPv4 server
+After=natlab-hostapd.service
+
+[Service]
+ExecStart=$(command -v dnsmasq) --keep-in-foreground --pid-file=$RUN_DIR/dnsmasq.pid --conf-file=$CONF_DIR/dnsmasq.conf
+Restart=on-failure" || true
+
+  write_unit natlab-dns "[Unit]
+Description=natlab: DNS resolver (DNS64 in NAT64 mode)
+
+[Service]
+ExecStart=$(command -v unbound) -d -p -c $CONF_DIR/unbound.conf
+ExecReload=/bin/kill -HUP \$MAINPID
+Restart=on-failure" || true
+
+  write_unit natlab-radvd "[Unit]
+Description=natlab: IPv6 router advertisements
+After=natlab-hostapd.service
+
+[Service]
+ExecStart=$(command -v radvd) --nodaemon -C $CONF_DIR/radvd.conf -p $RUN_DIR/radvd.pid
+ExecReload=/bin/kill -HUP \$MAINPID
+Restart=on-failure" || true
+
+  write_unit natlab-ndp "[Unit]
+Description=natlab: NDP proxy for lab devices in the home /64
+
+[Service]
+ExecStart=/bin/sh -c 'exec $(command -v python3) -I $STATE_DIR/ndp-proxy.py \"\$(cat $RUN_DIR/prefix)\" $LAN_IF $LAB_IF'
+Restart=on-failure" || true
+
+  # Units from earlier versions.
+  local old
+  for old in "${OLD_UNITS[@]}"; do
+    if [[ -f $UNIT_DIR/$old.service ]]; then
+      systemctl disable --now "$old" 2>/dev/null || true
+      rm -f "$UNIT_DIR/$old.service"
+    fi
+  done
+
+  if have tayga; then
+    local tayga_bin
+    tayga_bin=$(command -v tayga)
+    write_unit natlab-tayga "[Unit]
+Description=natlab: NAT64 translator
+
+[Service]
+ExecStartPre=-$tayga_bin --rmtun --config $CONF_DIR/tayga.conf
+ExecStartPre=$tayga_bin --mktun --config $CONF_DIR/tayga.conf
+ExecStartPre=$ip_bin link set nat64 up
+ExecStartPre=$ip_bin route replace $NAT64_POOL dev nat64
+ExecStartPre=$ip_bin -6 route replace $NAT64_PREFIX dev nat64
+ExecStartPre=$ip_bin -6 route replace $TAYGA_V6/128 dev nat64
+ExecStart=$tayga_bin --nodetach --config $CONF_DIR/tayga.conf
+ExecStopPost=-$tayga_bin --rmtun --config $CONF_DIR/tayga.conf
+Restart=on-failure" || true
+  fi
+}
+
+cmd_install() {
+  need_root
+  local country="" ssid="" channel="" force=0
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --country) country=${2:-}; shift 2 ;;
+      --ssid) ssid=${2:-}; shift 2 ;;
+      --channel) channel=${2:-}; shift 2 ;;
+      --force) force=1; shift ;;
+      *) usage 1 ;;
+    esac
+  done
+
+  # shellcheck source=/dev/null
+  [[ -f /etc/os-release ]] && source /etc/os-release
+  [[ ${ID:-} == debian || ${ID_LIKE:-} == *debian* ]] || die "expects Raspberry Pi OS (Debian)"
+  have nmcli || die "expects NetworkManager (Raspberry Pi OS Bookworm or later)"
+
+  # Defaults, then any earlier install's settings, then the flags.
+  SSID=natlab COUNTRY="" CHANNEL=6 LAN_IF=eth0 WLAN_IF=wlan0 IPV6_UPSTREAM=auto
+  if [[ -f $CONF_DIR/natlab.conf ]]; then
+    # shellcheck source=/dev/null
+    source "$CONF_DIR/natlab.conf"
+  fi
+  [[ -n $ssid ]] && SSID=$ssid
+  [[ -n $channel ]] && CHANNEL=$channel
+  [[ -n $country ]] && COUNTRY=$country
+  if [[ -z $COUNTRY ]] && have raspi-config; then
+    COUNTRY=$(raspi-config nonint get_wifi_country 2>/dev/null || true)
+  fi
+  [[ $COUNTRY =~ ^[A-Z]{2}$ ]] || die "give the Wi-Fi country code, for example --country NZ"
+  [[ $CHANNEL =~ ^([1-9]|1[0-3])$ ]] || die "--channel must be a 2.4 GHz channel, 1 to 13"
+
+  ip link show dev "$WLAN_IF" >/dev/null 2>&1 || die "no $WLAN_IF interface"
+  link_up "$LAN_IF" || die "$LAN_IF has no link: connect the Pi to the home router by Ethernet"
+  local devices
+  devices=$(nmcli -t -f DEVICE,STATE device 2>/dev/null || true)
+  if [[ $force == 0 && $'\n'$devices == *$'\n'"$WLAN_IF:connected"* ]]; then
+    die "$WLAN_IF is connected to a Wi-Fi network, and install turns it into the lab's access point. If you are logged in over Wi-Fi you will lose the session: log in over Ethernet, then run install again with --force"
+  fi
+
+  echo "Installing packages..."
+  apt-get update -qq
+  local pkg missing=()
+  for pkg in "${REQUIRED_PKGS[@]}"; do
+    installed "$pkg" || missing+=("$pkg")
+  done
+  for pkg in "${OPTIONAL_PKGS[@]}"; do
+    if installed "$pkg"; then continue; fi
+    if apt-cache show "$pkg" >/dev/null 2>&1; then
+      missing+=("$pkg")
+    else
+      warn "package $pkg is not available: $(missing_effect "$pkg")"
+    fi
+  done
+  mkdir -p "$CONF_DIR" "$STATE_DIR/tayga" "$RUN_DIR"
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"
+    printf '%s\n' "${missing[@]}" >>"$CONF_DIR/installed-packages"
+    # The distribution's services would clash with natlab's own units.
+    for pkg in "${missing[@]}"; do
+      case $pkg in
+        hostapd | unbound | radvd | ndppd | tayga) systemctl disable --now "$pkg" 2>/dev/null || true ;;
+      esac
+    done
+  fi
+
+  if [[ ! -f $CONF_DIR/original-sysctl ]]; then
+    {
+      echo "net.ipv4.ip_forward=$(sysctl -n net.ipv4.ip_forward)"
+      echo "net.ipv6.conf.all.forwarding=$(sysctl -n net.ipv6.conf.all.forwarding)"
+    } >"$CONF_DIR/original-sysctl"
+  fi
+  write_conf
+  if [[ ! -s $CONF_DIR/passphrase ]]; then
+    # A finite read: an endless tr into head would die of SIGPIPE, which pipefail makes fatal.
+    local pass
+    pass=$(head -c 1024 /dev/urandom | LC_ALL=C tr -dc 'A-HJ-NP-Za-km-z2-9')
+    (umask 077 && printf '%s\n' "${pass:0:16}" >"$CONF_DIR/passphrase")
+  fi
+  chmod 0600 "$CONF_DIR/passphrase"
+  if [[ ! -f $CONF_DIR/mode.env ]]; then
+    preset_values dual
+    IMPAIR_DELAY="" IMPAIR_LOSS=""
+    write_mode
+  fi
+
+  local self
+  self=$(readlink -f "${BASH_SOURCE[0]}")
+  [[ $self == "$BIN" ]] || install -m 0755 "$self" "$BIN"
+
+  write_if_changed "$SYSCTL_CONF" "net.ipv4.ip_forward=1
+net.ipv6.conf.all.forwarding=1
+net.ipv6.conf.$LAN_IF.accept_ra=2" || true
+  write_if_changed "$NM_CONF" "[keyfile]
+unmanaged-devices=interface-name:$WLAN_IF;interface-name:$LAB_IF;interface-name:$TEST_HOST_IF" || true
+  write_units
+  systemctl daemon-reload
+  if [[ ${#CHANGED_UNITS[@]} -gt 0 ]]; then
+    systemctl try-restart "${CHANGED_UNITS[@]}" || true
+  fi
+  systemctl reload NetworkManager || true
+  nmcli device set "$WLAN_IF" managed no 2>/dev/null || true
+  have raspi-config && raspi-config nonint do_wifi_country "$COUNTRY" || true
+  iw reg set "$COUNTRY" || true
+
+  systemctl enable natlab-apply >/dev/null
+  echo "Starting the lab..."
+  systemctl restart natlab-apply
+  echo
+  cmd_status
+  echo
+  cmd_wifi
+}
+
+cmd_clean() {
+  need_root
+  local purge=0
+  [[ ${1:-} == --purge ]] && purge=1
+  LAN_IF=eth0 WLAN_IF=wlan0
+  if [[ -f $CONF_DIR/natlab.conf ]]; then
+    # shellcheck source=/dev/null
+    source "$CONF_DIR/natlab.conf"
+  fi
+
+  systemctl disable natlab-apply 2>/dev/null || true
+  local u
+  for u in "${UNITS[@]}" "${OLD_UNITS[@]}"; do systemctl stop "$u" 2>/dev/null || true; done
+  selftest_teardown
+  nft delete table inet natlab 2>/dev/null || true
+  clear_lab_rules
+  ip link del "$LAB_IF" 2>/dev/null || true
+  ip addr flush dev "$WLAN_IF" scope global 2>/dev/null || true
+  sysctl -q -w "net.ipv6.conf.$LAN_IF.proxy_ndp=0" || true
+
+  if [[ -f $CONF_DIR/original-sysctl ]]; then
+    sysctl -q -p "$CONF_DIR/original-sysctl" || true
+  fi
+  local pkgs=()
+  if [[ -f $CONF_DIR/installed-packages ]]; then
+    mapfile -t pkgs < <(sort -u "$CONF_DIR/installed-packages")
+  fi
+
+  for u in "${UNITS[@]}" "${OLD_UNITS[@]}"; do rm -f "$UNIT_DIR/$u.service"; done
+  rm -f "$NM_CONF" "$SYSCTL_CONF"
+  rm -rf "$CONF_DIR" "$STATE_DIR" "$RUN_DIR"
+  systemctl daemon-reload
+  systemctl reload NetworkManager 2>/dev/null || true
+  nmcli device set "$WLAN_IF" managed yes 2>/dev/null || true
+
+  if [[ $purge == 1 && ${#pkgs[@]} -gt 0 ]]; then
+    echo "Removing packages: ${pkgs[*]}"
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq "${pkgs[@]}"
+  elif [[ ${#pkgs[@]} -gt 0 ]]; then
+    echo "These packages are left installed; to remove them: sudo apt purge ${pkgs[*]}"
+  fi
+  rm -f "$BIN"
+  echo "natlab removed. $WLAN_IF is managed by NetworkManager again."
+}
+
+main() {
+  [[ $# -ge 1 ]] || usage 1
+  local cmd=$1
+  shift
+  case $cmd in
+    install) cmd_install "$@" ;;
+    apply) cmd_apply "$@" ;;
+    mode) cmd_mode "$@" ;;
+    preset) cmd_preset "$@" ;;
+    impair) cmd_impair "$@" ;;
+    status) cmd_status ;;
+    selftest) cmd_selftest "$@" ;;
+    diag) cmd_diag ;;
+    capture) cmd_capture "$@" ;;
+    wifi) cmd_wifi ;;
+    clean) cmd_clean "$@" ;;
+    -h | --help | help) usage 0 ;;
+    *) usage 1 ;;
+  esac
+}
+
+main "$@"
