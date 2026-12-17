@@ -1,6 +1,6 @@
 # Project guidelines
 
-The maintainers load a shared way of working for all Bingle repositories (issues, worktrees and the pull request flow) from their own Claude settings. This file holds what is specific to this repository. It wins where the two differ.
+The maintainers may load a shared way of working (issues, worktrees and the pull request flow) from their own Claude settings. This file holds what is specific to this repository. It wins where the two differ.
 
 ## Repository
 
@@ -24,6 +24,6 @@ The maintainers load a shared way of working for all Bingle repositories (issues
 - Shell scripts are bash, start with `set -euo pipefail`, and pass `shellcheck`.
 - Any shell command in docs, PRs or issues is a single line with no backslash continuations.
 - Don't use Title Case in comments. Expand acronyms on first use in documents.
-- The AWS stack is TestNet only, has no SSH, and exposes no management API to the internet. `down` deletes everything it created.
+- The AWS stack carries test traffic only, has no SSH, and exposes no management API to the internet. `down` deletes everything it created.
 - Never commit secrets: WireGuard private keys, account passphrases or AWS credentials. Keep them out of the repository (for example in `~/.config/natlab/`).
 - Temporary and output files go in `tmp/`, which is gitignored.
