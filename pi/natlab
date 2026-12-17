@@ -34,12 +34,13 @@ NM_CONF=/etc/NetworkManager/conf.d/90-natlab.conf
 SYSCTL_CONF=/etc/sysctl.d/90-natlab.conf
 UNITS=(natlab-apply natlab-hostapd natlab-dhcp natlab-dns natlab-radvd natlab-ndppd natlab-tayga)
 
-# Lab addressing. The ULA (unique local address) on the Wi-Fi side is the DNS server's IPv6
-# address; it is not advertised, so clients only get the global prefix (or the NAT66 prefix).
+# Lab addressing. The ULA (unique local address) prefix on the Wi-Fi side holds the DNS server's
+# IPv6 address. With native IPv6 it is advertised alongside the home /64; with NAT66 it isn't.
 V4_NET=192.168.77.0/24
 V4_ADDR=192.168.77.1
 V4_POOL_START=192.168.77.100
 V4_POOL_END=192.168.77.199
+ULA_NET=fd77:6e61:746c::/64
 ULA_ADDR=fd77:6e61:746c::1
 NAT66_PREFIX=fd77:6e61:746c:1::/64
 NAT64_PREFIX=64:ff9b::/96
@@ -213,6 +214,21 @@ interface $WLAN_IF {
         AdvPreferredLifetime 300;
         DeprecatePrefix on;
     };
+EOF
+  # With native addresses, devices also get a lab ULA, so they reach the lab's DNS server (on that
+  # ULA) from an address the Pi routes to the Wi-Fi, before ndppd has found them.
+  if [[ $V6_UPSTREAM_IN_USE == ndp-proxy ]]; then
+    cat <<EOF
+    prefix $ULA_NET {
+        AdvOnLink on;
+        AdvAutonomous on;
+        AdvValidLifetime 600;
+        AdvPreferredLifetime 300;
+        DeprecatePrefix on;
+    };
+EOF
+  fi
+  cat <<EOF
     RDNSS $ULA_ADDR {
         AdvRDNSSLifetime 20;
     };
@@ -229,6 +245,8 @@ EOF
 gen_ndppd() {
   cat <<EOF
 proxy $LAN_IF {
+    # Adds a host route to the Wi-Fi for each lab device found, instead of routing the whole /64.
+    autowire yes
     rule $V6_PREFIX {
         iface $WLAN_IF
     }
@@ -342,10 +360,16 @@ cmd_apply() {
   resolve_v6_upstream "$wait_secs"
   local prev_prefix=""
   [[ -f $RUN_DIR/prefix ]] && prev_prefix=$(cat "$RUN_DIR/prefix")
-  if [[ -n $prev_prefix && $prev_prefix != "$V6_PREFIX" ]]; then
-    ip -6 route del "$prev_prefix" dev "$WLAN_IF" 2>/dev/null || true
+  # Never route the home /64 to the Wi-Fi as a whole: the Pi would then send its own replies to
+  # home hosts (such as an SSH session) out of the Wi-Fi. With the NDP proxy, ndppd's autowire
+  # adds a host route for each lab device it finds. Only the NAT66 prefix is routed whole.
+  local p
+  for p in "$prev_prefix" "$V6_PREFIX"; do
+    if [[ -n $p ]]; then ip -6 route del "$p" dev "$WLAN_IF" 2>/dev/null || true; fi
+  done
+  if [[ $V6_UPSTREAM_IN_USE == nat66 ]]; then
+    ip -6 route replace "$V6_PREFIX" dev "$WLAN_IF" metric 50
   fi
-  ip -6 route replace "$V6_PREFIX" dev "$WLAN_IF" metric 50
   echo "$V6_PREFIX" >"$RUN_DIR/prefix"
   echo "$V6_UPSTREAM_IN_USE" >"$RUN_DIR/upstream"
 
