@@ -1,6 +1,6 @@
 # natlab
 
-A network lab for testing Bingle on different IP configurations. A test device (iPhone, Mac, Android phone) joins the lab's Wi-Fi network, and a configurator page or REST API picks the network it gets: IPv4 only, IPv6 only with NAT64, full cone, restricted cone, port-restricted cone or symmetric NAT, firewalled IPv6, or mid-session loss of one IP family.
+A network lab for testing on different IP and NAT configurations. A test device (iPhone, Mac, Android phone) joins the lab's Wi-Fi network, and a configurator page or REST API picks the network it gets: IPv4 only, IPv6 only with NAT64, full cone, restricted cone, port-restricted cone or symmetric NAT, firewalled IPv6, or mid-session loss of one IP family.
 
 Tracked in bingle_admin #180.
 
