@@ -91,8 +91,20 @@ cmd_up() {
   # CloudFormation's Fn::Cidr writes the prefix uncompressed (…:0:0:0:0/64); use the usual form.
   prefix=$(python3 -I -c 'import ipaddress, sys; print(ipaddress.ip_network(sys.argv[1]))' "$(output LabIpv6Prefix)")
   port=$(output WireGuardPort)
-  local delegated
-  delegated=$(awsr ec2 describe-network-interfaces --network-interface-ids "$(output EntryInterfaceId)" --query 'NetworkInterfaces[0].Ipv6Prefixes[0].Ipv6Prefix' --output text)
+  local delegated eni
+  eni=$(output EntryInterfaceId)
+  # The template can't ask for the /80 (EC2 refuses an interface created with both an address
+  # count and a prefix count), so delegate it here, once; a stack that already has it keeps it.
+  delegated=$(awsr ec2 describe-network-interfaces --network-interface-ids "$eni" --query 'NetworkInterfaces[0].Ipv6Prefixes[0].Ipv6Prefix' --output text)
+  if [[ $delegated != */80 ]]; then
+    echo "==> delegating an IPv6 /80 to the entry interface"
+    awsr ec2 assign-ipv6-addresses --network-interface-id "$eni" --ipv6-prefix-count 1 >/dev/null
+    for _ in $(seq 1 30); do
+      delegated=$(awsr ec2 describe-network-interfaces --network-interface-ids "$eni" --query 'NetworkInterfaces[0].Ipv6Prefixes[0].Ipv6Prefix' --output text)
+      [[ $delegated == */80 ]] && break
+      sleep 2
+    done
+  fi
   [[ $delegated == */80 ]] || die "the interface has no delegated IPv6 /80: $delegated"
   echo "    instance $id, entry $entry, slot $slot ($slot_private), lab /64 $prefix, public IPv6 /80 $delegated"
 

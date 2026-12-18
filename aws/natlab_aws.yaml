@@ -168,7 +168,9 @@ Resources:
           Value: !Ref CostTag
 
   # Source/destination checking is off, so the interface can forward for lab devices. The
-  # delegated /80 (Ipv6PrefixCount) holds the lab devices' public IPv6 addresses.
+  # delegated /80 that holds the lab devices' public IPv6 addresses is assigned by
+  # aws/natlab_aws.sh up once the stack exists: EC2 refuses an interface created with both
+  # Ipv6AddressCount and Ipv6PrefixCount ("can only specify one of ...").
   EntryInterface:
     Type: AWS::EC2::NetworkInterface
     Properties:
@@ -177,7 +179,6 @@ Resources:
       SourceDestCheck: false
       SecondaryPrivateIpAddressCount: 1
       Ipv6AddressCount: 1
-      Ipv6PrefixCount: 1
       Tags:
         - Key: Name
           Value: !Sub '${AWS::StackName}-eni'

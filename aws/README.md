@@ -55,7 +55,7 @@ While it's up, the instance and its two Elastic IPs cost about $0.03 an hour. Th
 
 - **The stack (`natlab_aws.yaml`):**
   - a VPC with an Amazon IPv6 /56, split into two /64s;
-  - one t4g.small Ubuntu instance in the first /64, on a network interface with source/destination checking off, a second private IPv4 address and a delegated IPv6 /80;
+  - one t4g.small Ubuntu instance in the first /64, on a network interface with source/destination checking off, a second private IPv4 address and a delegated IPv6 /80 (which `up` assigns once the stack exists, because EC2 refuses an interface created with both an IPv6 address and an IPv6 prefix);
   - two Elastic IPs: one for the instance (and the WireGuard endpoint), and the slot address lab devices appear behind;
   - a security group that lets traffic in, because nftables on the instance and on the Pi decides what reaches a device;
   - Session Manager access only: there is no inbound SSH.
