@@ -19,7 +19,8 @@
 # map6 or status)
 #
 # NAT types, for lab IPv4 leaving through the slot address (AWS maps its Elastic IP 1:1):
-#   fullcone        the source port is kept, and anyone may send to it (a dynamic map, port -> device)
+#   fullcone        the source port is kept, and anyone may send to it (a dynamic map, port -> device,
+#                   held for 3 minutes after the device's last packet from that port)
 #   restricted      as fullcone, but only from addresses the device has sent to
 #   portrestricted  as fullcone, but only from address and port pairs the device has sent to
 #   symmetric       a random port per destination; only replies come in
@@ -182,10 +183,13 @@ table ip natlab_entry {
 }
 delete table ip natlab_entry
 table ip natlab_entry {
+    # Public port -> device. Every outbound packet refreshes its port's entry, which expires after
+    # 3 minutes without one, as a NAT's UDP bindings do. The packet path can't replace an entry's
+    # value, so the expiry is also what frees a port when a device rejoins with another address.
     map cone {
         type inet_service : ipv4_addr
         flags dynamic,timeout
-        timeout 30m
+        timeout 3m
     }
     set sent_to {
         type ipv4_addr . ipv4_addr

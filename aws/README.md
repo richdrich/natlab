@@ -60,7 +60,7 @@ While it's up, the instance and its two Elastic IPs cost about $0.03 an hour. Th
   - a security group that lets traffic in, because nftables on the instance and on the Pi decides what reaches a device;
   - Session Manager access only: there is no inbound SSH.
 - **The agent (`natlab-entry`):** `natlab_aws.sh` installs it with SSM Run Command. It ends the WireGuard tunnel, routes the lab's networks through it, and applies the NAT:
-  - **IPv4:** lab traffic leaves through the slot address, which AWS maps 1:1 to its Elastic IP. In the cone types, a dynamic map remembers which device each public port belongs to, so the device keeps its port. The types differ only in which inbound traffic they allow.
+  - **IPv4:** lab traffic leaves through the slot address, which AWS maps 1:1 to its Elastic IP. In the cone types, a dynamic map remembers which device each public port belongs to, so the device keeps its port. The types differ only in which inbound traffic they allow. A port's entry lasts 3 minutes after the device's last packet from it, like a NAT's UDP binding. The kernel can't replace an entry from the packet path, so a device that rejoins with a new address (an iPhone rotating its private Wi-Fi address, say) may find a reused port still pointing at its old address for up to 3 minutes.
   - **IPv6:** see below.
 - **The Pi's end (`natlab aws`):**
   - `keys` makes the Pi's WireGuard and SSH keys;
