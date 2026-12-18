@@ -84,6 +84,8 @@ Log in (`ssh <user>@<host>.local`) and pick a preset:
 | `nat64` | none | open | on (with DNS64) |
 | `symmetric` | symmetric NAT | none | off |
 
+With an AWS entry node attached, four more presets put devices on the internet at the entry node, with a public IPv4 address behind a chosen NAT type and a public IPv6 address no home router filters: `aws-open`, `aws-restricted`, `aws-portrestricted` and `aws-symmetric`. See [../aws/README.md](../aws/README.md).
+
 Pick one with `sudo natlab preset nat64`. You can also set each part on its own, for example to keep IPv6 and block IPv4 mid-session:
 
 ```

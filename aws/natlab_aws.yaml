@@ -1,0 +1,288 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'natlab entry node: an EC2 instance at the end of a WireGuard tunnel from the natlab Pi, giving lab devices a public IPv4 address behind a NAT of a chosen type, and a routed public IPv6 /64. Create and delete it with aws/natlab_aws.sh.'
+
+# How it works:
+#
+# - The instance has two Elastic IPs: one on its primary private address (its own, and the
+#   WireGuard endpoint), and a "slot" one on a secondary private address. Lab devices' IPv4
+#   traffic leaves through the slot address, behind the NAT type natlab-entry sets (full cone,
+#   restricted, port-restricted or symmetric). AWS maps the slot's Elastic IP to it 1:1.
+# - The VPC's IPv6 /56 is split into two /64s. The instance lives in the first. The second, LabSubnet,
+#   holds no instance: the Pi advertises it to lab devices, which take their addresses from it by
+#   SLAAC. AWS won't deliver inbound traffic for such a /64 to the instance (an internet gateway
+#   ingress route to the interface was tried: outbound was accepted, but nothing came back in), so
+#   the interface also has a delegated /80, which AWS does deliver. natlab-entry maps each lab
+#   address 1:1 to an address in the /80 (the /80 prefix plus the device's low 48 bits, or the next
+#   free one on a clash), both ways: a consistent, endpoint-independent prefix translation.
+# - The security group lets inbound traffic in; the NAT and firewall behaviour is set by nftables
+#   on the instance and on the Pi. There is no inbound SSH: the shell is Session Manager, and the Pi
+#   reaches the instance's SSH only through the tunnel.
+
+Parameters:
+  InstanceType:
+    Type: String
+    Default: 't4g.small'
+    Description: 'An arm64 (Graviton) type'
+  UbuntuAMI:
+    Type: 'AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>'
+    Default: '/aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id'
+  CostTag:
+    Type: String
+    Default: 'natlab'
+    Description: 'Cost allocation tag'
+  WireGuardPort:
+    Type: Number
+    Default: 51820
+
+Resources:
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: '10.78.0.0/16'
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-vpc'
+        - Key: cost
+          Value: !Ref CostTag
+
+  VPCIpv6CidrBlock:
+    Type: AWS::EC2::VPCCidrBlock
+    Properties:
+      VpcId: !Ref VPC
+      AmazonProvidedIpv6CidrBlock: true
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: cost
+          Value: !Ref CostTag
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # The instance's subnet: the first /64 of the VPC's /56.
+  EntrySubnet:
+    Type: AWS::EC2::Subnet
+    DependsOn: VPCIpv6CidrBlock
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: '10.78.0.0/24'
+      Ipv6CidrBlock: !Select [ 0, !Cidr [ !Select [ 0, !GetAtt VPC.Ipv6CidrBlocks ], 2, 64 ] ]
+      AssignIpv6AddressOnCreation: true
+      AvailabilityZone: !Select [ 0, !GetAZs '' ]
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-entry'
+        - Key: cost
+          Value: !Ref CostTag
+
+  # The lab devices' /64: no instance lives here. It reserves the range the devices' addresses
+  # come from; their traffic goes out translated into the interface's delegated /80.
+  LabSubnet:
+    Type: AWS::EC2::Subnet
+    DependsOn: VPCIpv6CidrBlock
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: '10.78.1.0/24'
+      Ipv6CidrBlock: !Select [ 1, !Cidr [ !Select [ 0, !GetAtt VPC.Ipv6CidrBlocks ], 2, 64 ] ]
+      AvailabilityZone: !Select [ 0, !GetAZs '' ]
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-lab'
+        - Key: cost
+          Value: !Ref CostTag
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: cost
+          Value: !Ref CostTag
+
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: '0.0.0.0/0'
+      GatewayId: !Ref InternetGateway
+
+  DefaultRouteIpv6:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationIpv6CidrBlock: '::/0'
+      GatewayId: !Ref InternetGateway
+
+  EntrySubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref EntrySubnet
+      RouteTableId: !Ref RouteTable
+
+  EntrySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: 'natlab entry: WireGuard and lab traffic in (filtered by nftables), no SSH'
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: udp
+          FromPort: 1
+          ToPort: 65535
+          CidrIp: '0.0.0.0/0'
+        - IpProtocol: udp
+          FromPort: 1
+          ToPort: 65535
+          CidrIpv6: '::/0'
+        - IpProtocol: tcp
+          FromPort: 1024
+          ToPort: 65535
+          CidrIp: '0.0.0.0/0'
+        - IpProtocol: tcp
+          FromPort: 1024
+          ToPort: 65535
+          CidrIpv6: '::/0'
+        - IpProtocol: icmp
+          FromPort: -1
+          ToPort: -1
+          CidrIp: '0.0.0.0/0'
+        - IpProtocol: '58'
+          FromPort: -1
+          ToPort: -1
+          CidrIpv6: '::/0'
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: '0.0.0.0/0'
+        - IpProtocol: '-1'
+          CidrIpv6: '::/0'
+      Tags:
+        - Key: cost
+          Value: !Ref CostTag
+
+  # Source/destination checking is off, so the interface can forward for lab devices. The
+  # delegated /80 that holds the lab devices' public IPv6 addresses is assigned by
+  # aws/natlab_aws.sh up once the stack exists: EC2 refuses an interface created with both
+  # Ipv6AddressCount and Ipv6PrefixCount ("can only specify one of ...").
+  EntryInterface:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId: !Ref EntrySubnet
+      GroupSet: [ !Ref EntrySecurityGroup ]
+      SourceDestCheck: false
+      SecondaryPrivateIpAddressCount: 1
+      Ipv6AddressCount: 1
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-eni'
+        - Key: cost
+          Value: !Ref CostTag
+
+  EntryAddress:
+    Type: AWS::EC2::EIP
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-entry'
+        - Key: cost
+          Value: !Ref CostTag
+
+  EntryAddressAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt EntryAddress.AllocationId
+      NetworkInterfaceId: !Ref EntryInterface
+      PrivateIpAddress: !GetAtt EntryInterface.PrimaryPrivateIpAddress
+
+  SlotAddress:
+    Type: AWS::EC2::EIP
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-slot'
+        - Key: cost
+          Value: !Ref CostTag
+
+  SlotAddressAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt SlotAddress.AllocationId
+      NetworkInterfaceId: !Ref EntryInterface
+      PrivateIpAddress: !Select [ 0, !GetAtt EntryInterface.SecondaryPrivateIpAddresses ]
+
+  # Session Manager only: the shell and Run Command, which aws/natlab_aws.sh uses to install and
+  # configure natlab-entry.
+  EntryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  EntryInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [ !Ref EntryRole ]
+
+  EntryInstance:
+    Type: AWS::EC2::Instance
+    DependsOn: [ DefaultRoute, DefaultRouteIpv6, EntryAddressAssociation ]
+    Properties:
+      ImageId: !Ref UbuntuAMI
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref EntryInstanceProfile
+      NetworkInterfaces:
+        - NetworkInterfaceId: !Ref EntryInterface
+          DeviceIndex: '0'
+      MetadataOptions:
+        HttpTokens: required
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -eux
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -q
+          apt-get install -y -q wireguard-tools nftables conntrack
+          touch /var/lib/natlab-entry-ready
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}'
+        - Key: cost
+          Value: !Ref CostTag
+
+Outputs:
+  InstanceId:
+    Value: !Ref EntryInstance
+  EntryInterfaceId:
+    Description: 'The interface whose delegated /80 holds the lab devices public IPv6 addresses'
+    Value: !Ref EntryInterface
+  EntryPublicIp:
+    Description: 'The instance own public IPv4 address, and the WireGuard endpoint'
+    Value: !Ref EntryAddress
+  SlotPublicIp:
+    Description: 'The public IPv4 address lab devices appear behind'
+    Value: !Ref SlotAddress
+  SlotPrivateIp:
+    Value: !Select [ 0, !GetAtt EntryInterface.SecondaryPrivateIpAddresses ]
+  LabIpv6Prefix:
+    Description: 'The /64 the Pi advertises to lab devices (translated 1:1 into the interface delegated /80)'
+    Value: !Select [ 1, !Cidr [ !Select [ 0, !GetAtt VPC.Ipv6CidrBlocks ], 2, 64 ] ]
+  WireGuardPort:
+    Value: !Ref WireGuardPort
