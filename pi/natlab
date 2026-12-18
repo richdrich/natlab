@@ -274,6 +274,22 @@ EOF
     };
 EOF
   fi
+  # After a switch between the home /64 and the AWS lab /64, devices still hold addresses from the
+  # old prefix, preferred for up to 5 minutes, and would keep using them as their source, which the
+  # new uplink can't carry. A preferred lifetime of 0 deprecates them at once. (Devices ignore an
+  # attempt to shorten the valid lifetime, so the addresses linger, unused, until they expire.)
+  local old
+  old=$(cat "$RUN_DIR/old_prefix" 2>/dev/null || true)
+  if [[ -n $old && $old != "$V6_PREFIX" ]]; then
+    cat <<EOF
+    prefix $old {
+        AdvOnLink off;
+        AdvAutonomous on;
+        AdvValidLifetime 0;
+        AdvPreferredLifetime 0;
+    };
+EOF
+  fi
   cat <<EOF
     RDNSS $ULA_ADDR {
         AdvRDNSSLifetime 20;
@@ -637,6 +653,9 @@ cmd_apply() {
     for from in "$LAN_IF" nat64 "$LAB_IF"; do
       ip -6 rule add priority "$LAB_RULE_PRIORITY" iif "$from" to "$V6_PREFIX" lookup "$LAB_TABLE"
     done
+  fi
+  if [[ -n $prev_prefix && $prev_prefix != "$V6_PREFIX" ]]; then
+    echo "$prev_prefix" >"$RUN_DIR/old_prefix"
   fi
   echo "$V6_PREFIX" >"$RUN_DIR/prefix"
   echo "$V6_UPSTREAM_IN_USE" >"$RUN_DIR/upstream"
