@@ -11,19 +11,20 @@ The maintainers may load a shared way of working (issues, worktrees and the pull
 ## Layout
 
 - `pi/`: the Raspberry Pi lab router (`pi/natlab`) and its guide.
-- `aws/` (planned): the CloudFormation stack and its script.
+- `aws/`: the entry node: the CloudFormation stack (`natlab_aws.yaml`), its agent (`natlab-entry`) and the script that creates, attaches and deletes it (`natlab_aws.sh`), with its guide.
 - `docs/modes/` (planned): one page per mode, with what the app should report.
 
 ## Testing
 
-- `shellcheck pi/natlab` must pass.
-- Run `sudo natlab selftest` on the Pi after any change to the mode engine, and before a PR is marked ready.
+- `shellcheck pi/natlab aws/natlab-entry aws/natlab_aws.sh` must pass.
+- Run `sudo natlab selftest` on the Pi after any change to the mode engine, and before a PR is marked ready. With an entry node attached, it also checks the aws-* presets.
+- The AWS stack: `aws cloudformation validate-template` must pass, and changes to it or the agent need an `up` and a selftest run.
 
 ## Conventions
 
 - Shell scripts are bash, start with `set -euo pipefail`, and pass `shellcheck`.
 - Any shell command in docs, PRs or issues is a single line with no backslash continuations.
 - Don't use Title Case in comments. Expand acronyms on first use in documents.
-- The AWS stack carries test traffic only, has no SSH, and exposes no management API to the internet. `down` deletes everything it created.
+- The AWS stack carries test traffic only, has no inbound SSH, and exposes no management API to the internet (the Pi reaches the agent only through the tunnel). `down` deletes everything it created.
 - Never commit secrets: WireGuard private keys, account passphrases or AWS credentials. Keep them out of the repository (for example in `~/.config/natlab/`).
 - Temporary and output files go in `tmp/`, which is gitignored.

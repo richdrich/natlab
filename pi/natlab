@@ -13,7 +13,7 @@
 #   sudo natlab preset dual|v4only|v6only|nat64|symmetric|aws-open|aws-restricted|aws-portrestricted|aws-symmetric
 #   sudo natlab mode [--uplink home|aws] [--ipv4 <mode>] [--ipv6 open|firewalled|blocked|none] [--nat64 on|off]
 #       --ipv4, uplink home: home|symmetric|blocked|none; uplink aws: fullcone|restricted|portrestricted|symmetric|blocked|none
-#   sudo natlab aws keys|attach --endpoint <ip:port> --peer <key> --v6-prefix <prefix/64> [--slot-ip <ip>]|detach|status
+#   sudo natlab aws keys|attach --endpoint <ip:port> --peer <key> --v6-prefix <prefix/64> --v6-public <prefix/80> [--slot-ip <ip>]|detach|status
 #   sudo natlab impair --delay <ms> [--loss <percent>]   |   sudo natlab impair off
 #   natlab status
 #   sudo natlab selftest [--verbose]
@@ -100,7 +100,7 @@ load_conf() {
   UPLINK=home
   # shellcheck source=/dev/null
   source "$CONF_DIR/mode.env"
-  AWS_ENDPOINT="" AWS_PEER_KEY="" AWS_V6_PREFIX="" AWS_SLOT_IP=""
+  AWS_ENDPOINT="" AWS_PEER_KEY="" AWS_V6_PREFIX="" AWS_V6_PUBLIC="" AWS_SLOT_IP=""
   if [[ -f $CONF_DIR/aws.conf ]]; then
     # shellcheck source=/dev/null
     source "$CONF_DIR/aws.conf"
@@ -294,11 +294,19 @@ EOF
 # device sends) and keeps a kernel proxy entry on the uplink for each, so the kernel answers the
 # router at once. Entries not seen for 15 minutes are removed. (ndppd 0.2.4, as Debian ships it,
 # drops the answer from a new device, leaving it unreachable for 30 s or more.)
+#
+# With the AWS uplink (mode "entry"), the same watcher reports each lab address in the AWS lab /64
+# to the entry node instead (natlab aws map6 add), which maps it 1:1 into its public /80. Those
+# mappings are kept, so a device keeps its public address and can be reached before it sends again.
 gen_ndp_proxy() {
   cat <<'EOF'
-"""natlab NDP proxy: kernel proxy entries on the uplink for lab devices' addresses in the home /64.
+"""natlab NDP proxy: makes lab devices' addresses reachable from outside, as the watcher finds them.
 
-Usage: ndp-proxy.py <prefix> <uplink> <lab bridge>
+Mode "proxy" (home uplink): kernel proxy entries on the uplink for addresses in the home /64.
+Mode "entry" (AWS uplink): each address in the AWS lab /64 is reported to the entry node, which maps
+it 1:1 to a public address.
+
+Usage: ndp-proxy.py <prefix> <uplink> <lab bridge> [proxy|entry]
 """
 import ipaddress
 import signal
@@ -329,15 +337,32 @@ def proxied(uplink, prefix):
     return out
 
 
+def entry_map6(op, addr):
+    result = subprocess.run(["/usr/local/sbin/natlab", "aws", "map6", op, str(addr)], check=False, capture_output=True, text=True)
+    return result.returncode == 0, (result.stdout or result.stderr).strip()
+
+
 def main():
     prefix = ipaddress.IPv6Network(sys.argv[1])
     uplink, lab = sys.argv[2], sys.argv[3]
-    for addr in proxied(uplink, prefix):
-        ip6("neigh", "del", "proxy", str(addr), "dev", uplink)
-
-    def stop(*_):
+    mode = sys.argv[4] if len(sys.argv) > 4 else "proxy"
+    if mode == "proxy":
         for addr in proxied(uplink, prefix):
             ip6("neigh", "del", "proxy", str(addr), "dev", uplink)
+
+    def add(addr):
+        if mode == "entry":
+            ok, out = entry_map6("add", addr)
+            print(f"map6 {addr} -> {out}" if ok else f"map6 {addr} failed: {out}", flush=True)
+            return ok
+        ip6("neigh", "replace", "proxy", str(addr), "dev", uplink)
+        print(f"proxy {addr}", flush=True)
+        return True
+
+    def stop(*_):
+        if mode == "proxy":
+            for addr in proxied(uplink, prefix):
+                ip6("neigh", "del", "proxy", str(addr), "dev", uplink)
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, stop)
@@ -347,8 +372,9 @@ def main():
     sock.bind((lab, 0))
     sock.settimeout(SWEEP_SECS)
     seen = {}
+    failed = {}
     last_sweep = time.monotonic()
-    print(f"proxying {prefix} on {uplink} for devices on {lab}", flush=True)
+    print(f"{mode}: {prefix} for devices on {lab}", flush=True)
     while True:
         try:
             frame, meta = sock.recvfrom(2048)
@@ -367,13 +393,18 @@ def main():
                 addr = ipaddress.IPv6Address(raw)
                 if addr in prefix:
                     if addr not in seen:
-                        ip6("neigh", "replace", "proxy", str(addr), "dev", uplink)
-                        print(f"proxy {addr}", flush=True)
+                        # After a failure (the tunnel still coming up), retry at most every 10 s.
+                        if now - failed.get(addr, -60) < 10:
+                            continue
+                        if not add(addr):
+                            failed[addr] = now
+                            continue
+                        failed.pop(addr, None)
                     seen[addr] = now
         if now - last_sweep >= SWEEP_SECS:
             last_sweep = now
             for addr, last in list(seen.items()):
-                if now - last > EXPIRE_SECS:
+                if mode == "proxy" and now - last > EXPIRE_SECS:
                     ip6("neigh", "del", "proxy", str(addr), "dev", uplink)
                     del seen[addr]
                     print(f"expired {addr}", flush=True)
@@ -662,11 +693,14 @@ cmd_apply() {
   write_if_changed "$CONF_DIR/radvd.conf" "$(gen_radvd "$pref64")" && changed=1
   svc natlab-radvd "$([[ $IPV6 == none ]] && echo 0 || echo 1)" "$changed" reload
 
-  local want_ndp=0
-  [[ $V6_UPSTREAM_IN_USE == ndp-proxy && $IPV6 != none ]] && want_ndp=1
-  sysctl -q -w "net.ipv6.conf.$LAN_IF.proxy_ndp=$want_ndp"
+  # The NDP proxy: kernel proxy entries for the home /64, or (AWS uplink) reports to the entry node.
+  local want_ndp=0 ndp_mode=proxy
+  [[ $V6_UPSTREAM_IN_USE == aws ]] && ndp_mode=entry
+  [[ ($V6_UPSTREAM_IN_USE == ndp-proxy || $V6_UPSTREAM_IN_USE == aws) && $IPV6 != none ]] && want_ndp=1
+  sysctl -q -w "net.ipv6.conf.$LAN_IF.proxy_ndp=$([[ $want_ndp == 1 && $ndp_mode == proxy ]] && echo 1 || echo 0)"
   changed=0
   write_if_changed "$STATE_DIR/ndp-proxy.py" "$(gen_ndp_proxy)" && changed=1
+  write_if_changed "$RUN_DIR/ndp-mode" "$ndp_mode" && changed=1
   [[ $prev_prefix != "$V6_PREFIX" ]] && changed=1
   svc natlab-ndp "$want_ndp" "$changed"
 
@@ -796,9 +830,9 @@ expected() {
         echo "  IPv6: behind NAT66 (no native IPv6 on the uplink), not open"
       elif [[ $upstream == aws ]]; then
         if [[ $IPV6 == open ]]; then
-          echo "  IPv6: native from the AWS lab /64, open: no firewall anywhere on the path"
+          echo "  IPv6: an address in the AWS lab /64, mapped 1:1 to one in $AWS_V6_PUBLIC (prefix translation): open, inbound allowed"
         else
-          echo "  IPv6: native from the AWS lab /64, behind the lab's stateful firewall"
+          echo "  IPv6: an address in the AWS lab /64, mapped 1:1 to one in $AWS_V6_PUBLIC, behind the lab's stateful firewall"
         fi
       elif [[ $IPV6 == open ]]; then
         echo "  IPv6: native; the lab allows inbound, but the home router's IPv6 firewall still applies"
@@ -1040,15 +1074,16 @@ def main():
                 print(mapped[0], mapped[1])
                 results += 1
         return 0 if results == len(STUN_SERVERS) else 1
-    if sys.argv[1] == "inbound4":
-        # inbound4 <dns server> <port> <seconds>: from a fixed port, open a mapping with one STUN
-        # request (printing the mapped address), then wait for an unsolicited "natlab-probe".
-        port, wait = int(sys.argv[3]), float(sys.argv[4])
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    if sys.argv[1] == "inbound":
+        # inbound <4|6> <dns server> <port> <seconds>: from a fixed port, open a mapping with one
+        # STUN request (printing the mapped address), then wait for an unsolicited "natlab-probe".
+        family = socket.AF_INET6 if sys.argv[2] == "6" else socket.AF_INET
+        port, wait = int(sys.argv[4]), float(sys.argv[5])
+        sock = socket.socket(family, socket.SOCK_DGRAM)
         sock.bind(("", port))
         sock.settimeout(3)
         host, stun_port = STUN_SERVERS[0]
-        mapped = stun(sock, (dns(sys.argv[2], host, "A")[0], stun_port))
+        mapped = stun(sock, (dns(sys.argv[3], host, "AAAA" if family == socket.AF_INET6 else "A")[0], stun_port))
         print("mapped", mapped[0], mapped[1], flush=True)
         deadline = time.monotonic() + wait
         while time.monotonic() < deadline:
@@ -1213,24 +1248,42 @@ stun4_mapped_addr() {
   awk '{print $1}' <<<"$out" | sort -u | head -n 1
 }
 
-# inbound4_reaches_client <port>: the client opens a mapping from <port>; then the Pi sends to the
-# slot address and that port from its own home connection, so the packet arrives at the entry node
-# from an address the client has never sent to. A full cone lets it in; restricted cones don't.
-inbound4_reaches_client() {
-  local port=$1 pid out
-  nsx python3 -I "$RUN_DIR/selftest.py" inbound4 "$V4_ADDR" "$port" 12 >"$RUN_DIR/inbound4.out" 2>&1 &
+# inbound_reaches_client <4|6> <port> <public address>: the client opens a mapping from <port>;
+# then the Pi sends to the client's public address and that port from its own home connection, so
+# the packet crosses the internet and arrives at the entry node from an address the client has never
+# sent to. A full cone (IPv4) or open IPv6 lets it in; restricted cones and the firewall don't.
+inbound_reaches_client() {
+  local fam=$1 port=$2 dest=$3 pid out dns=$V4_ADDR
+  [[ $fam == 6 ]] && dns=$ULA_ADDR
+  [[ -n $dest ]] || { echo "no public address to send to"; return 1; }
+  nsx python3 -I "$RUN_DIR/selftest.py" inbound "$fam" "$dns" "$port" 12 >"$RUN_DIR/inbound.out" 2>&1 &
   pid=$!
   sleep 4
   python3 -I -c 'import socket, sys, time
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+fam = socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET
+s = socket.socket(fam, socket.SOCK_DGRAM)
 for _ in range(6):
     s.sendto(b"natlab-probe", (sys.argv[1], int(sys.argv[2])))
-    time.sleep(0.5)' "$AWS_SLOT_IP" "$port"
+    time.sleep(0.5)' "$dest" "$port"
   local status=0
   wait "$pid" || status=$?
-  out=$(cat "$RUN_DIR/inbound4.out")
+  out=$(cat "$RUN_DIR/inbound.out")
   echo "$out"
   return "$status"
+}
+
+# The client's public IPv6 address from the entry node's mapping (adding it if new).
+client_public_v6() {
+  [[ -n $TEST_V6_ADDR ]] || return 0
+  entry_ssh "map6 add $TEST_V6_ADDR" 2>/dev/null | tail -n 1 || true
+}
+
+stun6_mapped_is_public() {
+  local out public
+  public=$(client_public_v6)
+  out=$(helper stun 6 "$ULA_ADDR" 2>/dev/null || true)
+  echo "public $public, STUN: $out"
+  [[ -n $public && $(awk '{print $1}' <<<"$out" | sort -u) == "$public" ]]
 }
 
 stun6_mapped_is_own() {
@@ -1258,14 +1311,17 @@ selftest_aws() {
   result "$([[ $mapped == "$AWS_SLOT_IP" ]] && echo 1 || echo 0)" "IPv4 STUN: mapped to the slot address $AWS_SLOT_IP (${mapped:-none})"
   ports=$(stun_ports 4 "$V4_ADDR")
   result "$([[ $ports == 1 ]] && echo 1 || echo 0)" "IPv4 STUN: mapping independent of destination"
-  expect 1 "IPv6 STUN: mapped address is the client's own" stun6_mapped_is_own
-  expect 1 "full cone: unsolicited IPv4 from a new address reaches the client" inbound4_reaches_client 40001
+  expect 1 "IPv6 STUN: mapped to the client's public address in $AWS_V6_PUBLIC" stun6_mapped_is_public
+  expect 1 "full cone: unsolicited IPv4 from a new address reaches the client" inbound_reaches_client 4 40001 "$AWS_SLOT_IP"
+  expect 1 "open IPv6: unsolicited IPv6 from outside reaches the client's public address" inbound_reaches_client 6 40003 "$(client_public_v6)"
 
   echo "aws-restricted (restricted cone IPv4, firewalled IPv6)"
   selftest_mode restricted firewalled off "" aws
   selftest_rejoin
   expect 1 "IPv4 reaches the internet through the tunnel" ping4
-  expect 0 "restricted cone: unsolicited IPv4 from a new address is dropped" inbound4_reaches_client 40002
+  expect 0 "restricted cone: unsolicited IPv4 from a new address is dropped" inbound_reaches_client 4 40002 "$AWS_SLOT_IP"
+  expect 1 "IPv6 reaches the internet through the tunnel" ping6
+  expect 0 "firewalled IPv6: unsolicited IPv6 from outside is dropped" inbound_reaches_client 6 40004 "$(client_public_v6)"
 
   echo "aws-symmetric (symmetric IPv4, firewalled IPv6)"
   selftest_mode symmetric firewalled off "" aws
@@ -1365,8 +1421,9 @@ cmd_selftest() {
     echo "aws-*: skipped (no AWS entry node attached)"
   fi
 
-  echo "Not covered: inbound IPv6 from outside (the Pi routes the lab /64 itself, so it can't send"
-  echo "to it over the internet), and anything a real Wi-Fi device does differently from a Linux client."
+  echo "Not covered: inbound to the home presets' IPv6 (the Pi can't send to the home /64 over the"
+  echo "internet; the aws-* checks do test inbound), and anything a real Wi-Fi device does"
+  echo "differently from a Linux client."
   selftest_restore
   trap - EXIT
   echo "selftest: $SELFTEST_PASSES passed, $SELFTEST_FAILS failed"
@@ -1464,12 +1521,13 @@ cmd_aws() {
       echo "SSH $(cat "$CONF_DIR/entry_ssh.pub")"
       ;;
     attach)
-      local endpoint="" peer="" prefix="" slot=""
+      local endpoint="" peer="" prefix="" public="" slot=""
       while [[ $# -gt 0 ]]; do
         case $1 in
           --endpoint) endpoint=${2:-}; shift 2 ;;
           --peer) peer=${2:-}; shift 2 ;;
           --v6-prefix) prefix=${2:-}; shift 2 ;;
+          --v6-public) public=${2:-}; shift 2 ;;
           --slot-ip) slot=${2:-}; shift 2 ;;
           *) usage 1 ;;
         esac
@@ -1477,10 +1535,12 @@ cmd_aws() {
       [[ $endpoint =~ ^[0-9.]+:[0-9]+$ ]] || die "--endpoint <IPv4>:<port> is required"
       [[ $peer =~ ^[A-Za-z0-9+/]{42,43}=$ ]] || die "--peer <the entry node's WireGuard public key> is required"
       [[ $prefix == *::/64 ]] || die "--v6-prefix <the lab /64> is required"
+      [[ $public == */80 ]] || die "--v6-public <the entry node's delegated /80> is required"
       {
         printf 'AWS_ENDPOINT=%q\n' "$endpoint"
         printf 'AWS_PEER_KEY=%q\n' "$peer"
         printf 'AWS_V6_PREFIX=%q\n' "$prefix"
+        printf 'AWS_V6_PUBLIC=%q\n' "$public"
         printf 'AWS_SLOT_IP=%q\n' "$slot"
       } >"$CONF_DIR/aws.conf"
       rm -f "$CONF_DIR/entry_known_hosts" "$RUN_DIR/entry_mode"
@@ -1505,9 +1565,17 @@ cmd_aws() {
       cmd_apply >/dev/null
       echo "detached; the uplink is home"
       ;;
+    map6)
+      # Used by natlab-ndp: has the entry node map a lab address to (add, printing it) or from its
+      # public address.
+      aws_attached || die "no AWS entry node is attached"
+      [[ ${1:-} == add || ${1:-} == del ]] || usage 1
+      [[ ${2:-} =~ ^[0-9a-fA-F:]+$ ]] || die "map6 takes an IPv6 address"
+      entry_ssh "map6 $1 $2"
+      ;;
     status)
       aws_attached || die "no AWS entry node is attached"
-      echo "endpoint $AWS_ENDPOINT, slot $AWS_SLOT_IP, lab /64 $AWS_V6_PREFIX"
+      echo "endpoint $AWS_ENDPOINT, slot $AWS_SLOT_IP, lab /64 $AWS_V6_PREFIX, public IPv6 $AWS_V6_PUBLIC"
       echo "last handshake $(aws_handshake)"
       entry_ssh status
       ;;
@@ -1599,10 +1667,10 @@ ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure" || true
 
   write_unit natlab-ndp "[Unit]
-Description=natlab: NDP proxy for lab devices in the home /64
+Description=natlab: NDP proxy for lab devices (home /64), or address reports to the AWS entry node
 
 [Service]
-ExecStart=/bin/sh -c 'exec $(command -v python3) -I $STATE_DIR/ndp-proxy.py \"\$(cat $RUN_DIR/prefix)\" $LAN_IF $LAB_IF'
+ExecStart=/bin/sh -c 'exec $(command -v python3) -I $STATE_DIR/ndp-proxy.py \"\$(cat $RUN_DIR/prefix)\" $LAN_IF $LAB_IF \"\$(cat $RUN_DIR/ndp-mode)\"'
 Restart=on-failure" || true
 
   # Units from earlier versions.

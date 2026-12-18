@@ -40,21 +40,28 @@ Modes the Pi provides alone:
 
 A genuine network change is the phone switching between the lab SSID and the home Wi-Fi.
 
-`sudo natlab selftest` checks every mode with a virtual client (32 checks), without a phone.
+`sudo natlab selftest` checks every mode with a virtual client, without a phone.
 
-### Tier 2: AWS slots
+### Tier 2: the AWS entry node
 
-A Pi behind the home NAT can't be more open than that NAT. For more open modes, the Pi routes the test SSID over WireGuard to a slot on a dual-stack EC2 instance. Each slot has its own Elastic IP and network namespace:
+Built: `aws/`. [aws/README.md](aws/README.md) has setup, how it works and its limits.
 
-| Mode | How |
-|---|---|
-| Full cone | static 1:1 SNAT and DNAT, all inbound allowed |
-| Restricted cone | 1:1 mapping; inbound only from addresses the slot has sent to (nftables dynamic set with a timeout) |
-| Port-restricted cone | as restricted, keyed on address and port |
-| Symmetric, UDP blocked, short binding timeout | as on the Pi |
-| IPv6 open or firewalled | addresses from an AWS /80 prefix delegation |
+A Pi behind the home NAT can't be more open than that NAT. For more open modes, the Pi sends the lab's traffic over WireGuard to an entry node, an EC2 instance, and lab devices appear on the internet there:
 
-The stack is created and deleted on demand. It is for test traffic only, has no SSH (it uses SSM Session Manager), and its management API is reachable only through the tunnel. A later phase runs a client under test inside the slots, for an automated matrix of modes.
+```
+lab device ── Pi ══ WireGuard ══ entry node (EC2) ── internet
+                                  IPv4: behind the slot Elastic IP, with the chosen NAT type
+                                  IPv6: lab /64 address mapped 1:1 into the instance's delegated /80
+```
+
+| Preset | IPv4 | IPv6 |
+|---|---|---|
+| `aws-open` | full cone: anyone may send to a mapped port | open: unsolicited inbound reaches the device |
+| `aws-restricted` | restricted cone: only from addresses the device has sent to | firewalled |
+| `aws-portrestricted` | port-restricted cone: only from address and port pairs the device has sent to | firewalled |
+| `aws-symmetric` | symmetric: a new port per destination | firewalled |
+
+The stack is created and deleted on demand (`aws/natlab_aws.sh up` and `down`). It's for test traffic only, has no inbound SSH (it uses SSM Session Manager), and the Pi reaches its agent only through the tunnel.
 
 ### Configurator
 
@@ -73,6 +80,6 @@ A small web app on the Pi, reachable from the LAN only:
 ## Plan
 
 1. Pi: a setup script, the mode engine and a selftest. **Done** (`pi/natlab`). The configurator page is still to do; until then, modes are set over SSH.
-2. AWS: a CloudFormation stack and script (`up`, `down`, `status`), the slot modes, and the Pi-to-slot tunnel. On a Starlink uplink this is also the only way to get open inbound IPv6, because the Starlink router blocks it.
-3. A matrix runner on the slots, which runs a client under test in every mode.
+2. AWS: a CloudFormation stack and script (`up`, `down`, `status`), the NAT types, and the Pi-to-entry tunnel. **Done** (`aws/`). On a Starlink uplink this is also the only way to get open inbound IPv6, because the Starlink router blocks it.
+3. A matrix runner that runs a client under test in every mode. `natlab client` makes this possible on the Pi, for any preset, including the aws-* ones.
 4. One page per mode saying what the app should report.

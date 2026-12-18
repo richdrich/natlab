@@ -8,22 +8,30 @@
 # tunnel, as user natlab, whose key may run only `remote`.
 #
 # Usage (as root, on the instance):
-#   natlab-entry setup --slot-ip <secondary private IPv4> --lab-v6 <lab /64>   prints the WireGuard public key
+#   natlab-entry setup --slot-ip <secondary private IPv4> --lab-v6 <lab /64> --delegated <the interface's /80>
+#                                                             prints the WireGuard public key
 #   natlab-entry peer --wg-key <Pi's WireGuard public key> --ssh-key <Pi's SSH public key line>
 #   natlab-entry mode --ipv4 fullcone|restricted|portrestricted|symmetric
+#   natlab-entry map6 add|del <lab IPv6 address>              add prints the public address
 #   natlab-entry apply
 #   natlab-entry status
-# As user natlab, from the Pi's SSH key: natlab-entry remote (reads SSH_ORIGINAL_COMMAND: mode or status)
+# As user natlab, from the Pi's SSH key: natlab-entry remote (reads SSH_ORIGINAL_COMMAND: mode,
+# map6 or status)
 #
 # NAT types, for lab IPv4 leaving through the slot address (AWS maps its Elastic IP 1:1):
 #   fullcone        the source port is kept, and anyone may send to it (a dynamic map, port -> device)
 #   restricted      as fullcone, but only from addresses the device has sent to
 #   portrestricted  as fullcone, but only from address and port pairs the device has sent to
 #   symmetric       a random port per destination; only replies come in
-# IPv6 is routed, not translated; the Pi applies the open or firewalled behaviour.
+# IPv6: lab devices take addresses from the lab /64 by SLAAC. AWS won't route that /64 back to the
+# instance, but it does deliver the interface's delegated /80, so each lab address is mapped 1:1 to
+# one in the /80, both ways (prefix translation): the /80 prefix plus the device's low 48 bits, or
+# the next free address on a clash. The table (map6) is kept on disk, so a device keeps its public
+# address; the Pi adds each lab address as it sees it. The Pi applies the open or firewalled
+# behaviour.
 
 set -Eeuo pipefail
-trap 'echo "natlab-entry: failed at line $LINENO: $BASH_COMMAND" >&2' ERR
+trap 'echo "natlab-entry: failed at line $LINENO: ${BASH_COMMAND%%$'"'"'\n'"'"'*}" >&2' ERR
 
 CONF_DIR=/etc/natlab-entry
 BIN=/usr/local/sbin/natlab-entry
@@ -46,7 +54,7 @@ usage() {
 
 load_conf() {
   [[ -f $CONF_DIR/entry.conf ]] || die "not set up: run natlab-entry setup"
-  UPLINK_IF="" SLOT_IP="" SLOT_PREFIX_LEN="" LAB_V6="" GW6=""
+  UPLINK_IF="" SLOT_IP="" SLOT_PREFIX_LEN="" LAB_V6="" GW6="" DELEGATED_V6=""
   # shellcheck source=/dev/null
   source "$CONF_DIR/entry.conf"
 }
@@ -55,16 +63,18 @@ uplink_if() { ip -o -4 route show default | awk '{print $5; exit}'; }
 
 cmd_setup() {
   need_root
-  local slot="" lab6=""
+  local slot="" lab6="" delegated=""
   while [[ $# -gt 0 ]]; do
     case $1 in
       --slot-ip) slot=${2:-}; shift 2 ;;
       --lab-v6) lab6=${2:-}; shift 2 ;;
+      --delegated) delegated=${2:-}; shift 2 ;;
       *) usage 1 ;;
     esac
   done
   [[ $slot =~ ^[0-9.]+$ ]] || die "--slot-ip <secondary private IPv4> is required"
   [[ $lab6 == *::/64 ]] || die "--lab-v6 <lab /64> is required"
+  [[ $delegated == */80 ]] || die "--delegated <the interface's delegated /80> is required"
   command -v wg >/dev/null || die "wireguard-tools is not installed yet (user data still running?)"
   command -v nft >/dev/null || die "nftables is not installed yet"
 
@@ -81,8 +91,10 @@ cmd_setup() {
     printf 'SLOT_IP=%q\n' "$slot"
     printf 'SLOT_PREFIX_LEN=%q\n' "${prefix_len:-24}"
     printf 'LAB_V6=%q\n' "$lab6"
+    printf 'DELEGATED_V6=%q\n' "$delegated"
     printf 'GW6=%q\n' "$gw6"
   } >"$CONF_DIR/entry.conf"
+  touch "$CONF_DIR/map6"
   [[ -f $CONF_DIR/mode ]] || echo fullcone >"$CONF_DIR/mode"
   if [[ ! -s $CONF_DIR/wg.key ]]; then
     (umask 077 && wg genkey >"$CONF_DIR/wg.key")
@@ -112,7 +124,7 @@ EOF
   if ! id "$REMOTE_USER" >/dev/null 2>&1; then
     useradd --system --create-home --shell /bin/bash "$REMOTE_USER"
   fi
-  printf '%s ALL=(root) NOPASSWD: %s mode --ipv4 *, %s status\n' "$REMOTE_USER" "$BIN" "$BIN" >/etc/sudoers.d/natlab-entry
+  printf '%s ALL=(root) NOPASSWD: %s mode --ipv4 *, %s map6 *, %s status\n' "$REMOTE_USER" "$BIN" "$BIN" "$BIN" >/etc/sudoers.d/natlab-entry
   chmod 0440 /etc/sudoers.d/natlab-entry
   visudo -cq -f /etc/sudoers.d/natlab-entry
 
@@ -205,6 +217,101 @@ $fwd_in
 EOF
 }
 
+# The IPv6 prefix translation: each lab address to its public address in the delegated /80 (out),
+# and back (in), from the map6 table.
+gen_nft6() {
+  local out_el="" in_el="" dev pub
+  while read -r dev pub; do
+    [[ -n $dev && -n $pub ]] || continue
+    out_el+="${out_el:+, }$dev : $pub"
+    in_el+="${in_el:+, }$pub : $dev"
+  done <"$CONF_DIR/map6"
+  local out_line="" in_line=""
+  if [[ -n $out_el ]]; then
+    out_line="        elements = { $out_el }"
+    in_line="        elements = { $in_el }"
+  fi
+  cat <<EOF
+table ip6 natlab_entry6 {
+}
+delete table ip6 natlab_entry6
+table ip6 natlab_entry6 {
+    map out6 {
+        type ipv6_addr : ipv6_addr
+$out_line
+    }
+    map in6 {
+        type ipv6_addr : ipv6_addr
+$in_line
+    }
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        iifname "$UPLINK_IF" ip6 daddr $DELEGATED_V6 counter dnat to ip6 daddr map @in6
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "$UPLINK_IF" ip6 saddr $LAB_V6 counter snat to ip6 saddr map @out6
+    }
+}
+EOF
+}
+
+apply_nft6() {
+  [[ -n $DELEGATED_V6 ]] || return 0
+  [[ -f $CONF_DIR/map6 ]] || touch "$CONF_DIR/map6"
+  gen_nft6 >"$CONF_DIR/natlab_entry6.nft"
+  nft -f "$CONF_DIR/natlab_entry6.nft"
+}
+
+# Adds (printing the public address) or removes a lab address's mapping. A new address gets the
+# /80 prefix plus its low 48 bits, or the next free address if another device holds that one.
+cmd_map6() {
+  need_root
+  load_conf
+  [[ -n $DELEGATED_V6 ]] || die "no delegated /80: run setup with --delegated"
+  local op=${1:-} dev=${2:-}
+  [[ $op == add || $op == del ]] || usage 1
+  python3 - "$op" "$dev" "$LAB_V6" "$DELEGATED_V6" "$CONF_DIR/map6" <<'PY'
+import ipaddress
+import sys
+
+op, dev_s, lab_s, delegated_s, path = sys.argv[1:6]
+try:
+    dev = ipaddress.IPv6Address(dev_s)
+except ValueError:
+    sys.exit(f"natlab-entry: not an IPv6 address: {dev_s}")
+if dev not in ipaddress.IPv6Network(lab_s):
+    sys.exit(f"natlab-entry: {dev} is not in the lab /64 {lab_s}")
+net = ipaddress.IPv6Network(delegated_s)
+table = {}
+with open(path) as f:
+    for line in f:
+        parts = line.split()
+        if len(parts) == 2:
+            table[ipaddress.IPv6Address(parts[0])] = ipaddress.IPv6Address(parts[1])
+if op == "del":
+    table.pop(dev, None)
+else:
+    if dev not in table:
+        taken = set(table.values())
+        host_bits = 128 - net.prefixlen
+        low = int(dev) & ((1 << host_bits) - 1)
+        for i in range(1 << 16):
+            candidate = ipaddress.IPv6Address(int(net.network_address) | ((low + i) % (1 << host_bits)))
+            if candidate not in taken and candidate != net.network_address:
+                break
+        else:
+            sys.exit("natlab-entry: the delegated /80 has no free address near this one")
+        table[dev] = candidate
+    print(table[dev])
+with open(path + ".new", "w") as f:
+    for d, p in table.items():
+        f.write(f"{d} {p}\n")
+PY
+  mv "$CONF_DIR/map6.new" "$CONF_DIR/map6"
+  apply_nft6
+}
+
 cmd_apply() {
   need_root
   load_conf
@@ -230,6 +337,12 @@ cmd_apply() {
 
   gen_nft "$mode" >"$CONF_DIR/natlab_entry.nft"
   nft -f "$CONF_DIR/natlab_entry.nft"
+
+  if [[ -n $DELEGATED_V6 ]]; then
+    # Unmapped addresses in the /80 go nowhere, rather than back out of the uplink.
+    ip -6 route replace unreachable "$DELEGATED_V6"
+    apply_nft6
+  fi
 }
 
 cmd_mode() {
@@ -253,6 +366,7 @@ cmd_status() {
   echo "slot $SLOT_IP on $UPLINK_IF; lab IPv6 $LAB_V6"
   wg show "$WG_IF" latest-handshakes | awk '{print "handshake " ($2 == 0 ? "never" : strftime("%F %T", $2))}'
   nft list map ip natlab_entry cone 2>/dev/null | grep -c ' : ' | awk '{print "cone mappings " $1}'
+  echo "IPv6 translation: lab $LAB_V6 <-> $DELEGATED_V6, $(grep -c . "$CONF_DIR/map6" 2>/dev/null || true) addresses"
 }
 
 # Run as user natlab from the Pi's key (authorized_keys forces it): only mode and status.
@@ -260,6 +374,8 @@ cmd_remote() {
   local cmd=${SSH_ORIGINAL_COMMAND:-}
   if [[ $cmd =~ ^mode\ --ipv4\ (fullcone|restricted|portrestricted|symmetric)$ ]]; then
     exec sudo -n "$BIN" mode --ipv4 "${BASH_REMATCH[1]}"
+  elif [[ $cmd =~ ^map6\ (add|del)\ ([0-9a-fA-F:]+)$ ]]; then
+    exec sudo -n "$BIN" map6 "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
   elif [[ $cmd == status ]]; then
     exec sudo -n "$BIN" status
   fi
@@ -275,6 +391,7 @@ main() {
     peer) cmd_peer "$@" ;;
     apply) cmd_apply ;;
     mode) cmd_mode "$@" ;;
+    map6) cmd_map6 "$@" ;;
     status) cmd_status ;;
     remote) cmd_remote ;;
     -h | --help | help) usage 0 ;;

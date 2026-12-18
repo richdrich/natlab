@@ -8,9 +8,12 @@ Description: 'natlab entry node: an EC2 instance at the end of a WireGuard tunne
 #   traffic leaves through the slot address, behind the NAT type natlab-entry sets (full cone,
 #   restricted, port-restricted or symmetric). AWS maps the slot's Elastic IP to it 1:1.
 # - The VPC's IPv6 /56 is split into two /64s. The instance lives in the first. The second, LabSubnet,
-#   holds no instance; an ingress route on the internet gateway, and a VPC route, send it to the
-#   instance's network interface, which forwards it through the tunnel to the Pi. The Pi advertises
-#   it to lab devices, so they get real, routable IPv6 addresses.
+#   holds no instance: the Pi advertises it to lab devices, which take their addresses from it by
+#   SLAAC. AWS won't deliver inbound traffic for such a /64 to the instance (an internet gateway
+#   ingress route to the interface was tried: outbound was accepted, but nothing came back in), so
+#   the interface also has a delegated /80, which AWS does deliver. natlab-entry maps each lab
+#   address 1:1 to an address in the /80 (the /80 prefix plus the device's low 48 bits, or the next
+#   free one on a clash), both ways: a consistent, endpoint-independent prefix translation.
 # - The security group lets inbound traffic in; the NAT and firewall behaviour is set by nftables
 #   on the instance and on the Pi. There is no inbound SSH: the shell is Session Manager, and the Pi
 #   reaches the instance's SSH only through the tunnel.
@@ -79,7 +82,8 @@ Resources:
         - Key: cost
           Value: !Ref CostTag
 
-  # The lab devices' /64: no instance lives here. The routes below send it to the instance.
+  # The lab devices' /64: no instance lives here. It reserves the range the devices' addresses
+  # come from; their traffic goes out translated into the interface's delegated /80.
   LabSubnet:
     Type: AWS::EC2::Subnet
     DependsOn: VPCIpv6CidrBlock
@@ -124,33 +128,6 @@ Resources:
       SubnetId: !Ref EntrySubnet
       RouteTableId: !Ref RouteTable
 
-  # Inbound from the internet: the gateway's own route table (ingress routing) sends the lab
-  # /64 to the instance's network interface instead of to the empty LabSubnet.
-  GatewayRouteTable:
-    Type: AWS::EC2::RouteTable
-    Properties:
-      VpcId: !Ref VPC
-      Tags:
-        - Key: Name
-          Value: !Sub '${AWS::StackName}-gateway'
-        - Key: cost
-          Value: !Ref CostTag
-
-  GatewayRouteTableAssociation:
-    Type: AWS::EC2::GatewayRouteTableAssociation
-    DependsOn: VPCGatewayAttachment
-    Properties:
-      GatewayId: !Ref InternetGateway
-      RouteTableId: !Ref GatewayRouteTable
-
-  GatewayLabRoute:
-    Type: AWS::EC2::Route
-    DependsOn: GatewayRouteTableAssociation
-    Properties:
-      RouteTableId: !Ref GatewayRouteTable
-      DestinationIpv6CidrBlock: !Select [ 1, !Cidr [ !Select [ 0, !GetAtt VPC.Ipv6CidrBlocks ], 2, 64 ] ]
-      NetworkInterfaceId: !Ref EntryInterface
-
   EntrySecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -190,7 +167,8 @@ Resources:
         - Key: cost
           Value: !Ref CostTag
 
-  # Source/destination checking is off, so the interface can forward for lab devices.
+  # Source/destination checking is off, so the interface can forward for lab devices. The
+  # delegated /80 (Ipv6PrefixCount) holds the lab devices' public IPv6 addresses.
   EntryInterface:
     Type: AWS::EC2::NetworkInterface
     Properties:
@@ -199,6 +177,7 @@ Resources:
       SourceDestCheck: false
       SecondaryPrivateIpAddressCount: 1
       Ipv6AddressCount: 1
+      Ipv6PrefixCount: 1
       Tags:
         - Key: Name
           Value: !Sub '${AWS::StackName}-eni'
@@ -290,6 +269,9 @@ Resources:
 Outputs:
   InstanceId:
     Value: !Ref EntryInstance
+  EntryInterfaceId:
+    Description: 'The interface whose delegated /80 holds the lab devices public IPv6 addresses'
+    Value: !Ref EntryInterface
   EntryPublicIp:
     Description: 'The instance own public IPv4 address, and the WireGuard endpoint'
     Value: !Ref EntryAddress
@@ -299,7 +281,7 @@ Outputs:
   SlotPrivateIp:
     Value: !Select [ 0, !GetAtt EntryInterface.SecondaryPrivateIpAddresses ]
   LabIpv6Prefix:
-    Description: 'The /64 the Pi advertises to lab devices'
+    Description: 'The /64 the Pi advertises to lab devices (translated 1:1 into the interface delegated /80)'
     Value: !Select [ 1, !Cidr [ !Select [ 0, !GetAtt VPC.Ipv6CidrBlocks ], 2, 64 ] ]
   WireGuardPort:
     Value: !Ref WireGuardPort

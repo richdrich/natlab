@@ -91,7 +91,10 @@ cmd_up() {
   # CloudFormation's Fn::Cidr writes the prefix uncompressed (…:0:0:0:0/64); use the usual form.
   prefix=$(python3 -I -c 'import ipaddress, sys; print(ipaddress.ip_network(sys.argv[1]))' "$(output LabIpv6Prefix)")
   port=$(output WireGuardPort)
-  echo "    instance $id, entry $entry, slot $slot ($slot_private), lab /64 $prefix"
+  local delegated
+  delegated=$(awsr ec2 describe-network-interfaces --network-interface-ids "$(output EntryInterfaceId)" --query 'NetworkInterfaces[0].Ipv6Prefixes[0].Ipv6Prefix' --output text)
+  [[ $delegated == */80 ]] || die "the interface has no delegated IPv6 /80: $delegated"
+  echo "    instance $id, entry $entry, slot $slot ($slot_private), lab /64 $prefix, public IPv6 /80 $delegated"
 
   wait_for_ssm "$id"
   echo "==> waiting for the instance's packages"
@@ -104,7 +107,7 @@ cmd_up() {
   local payload entry_key
   payload=$(gzip -9c "$SCRIPT_DIR/natlab-entry" | base64 | tr -d '\n')
   local setup_out
-  setup_out=$(run_on_entry "$id" "echo $payload | base64 -d | gunzip > /tmp/natlab-entry && bash /tmp/natlab-entry setup --slot-ip $slot_private --lab-v6 $prefix")
+  setup_out=$(run_on_entry "$id" "echo $payload | base64 -d | gunzip > /tmp/natlab-entry && bash /tmp/natlab-entry setup --slot-ip $slot_private --lab-v6 $prefix --delegated $delegated")
   entry_key=$(grep -E '^[A-Za-z0-9+/]{42,43}=$' <<<"$setup_out" | tail -n 1 || true)
   [[ -n $entry_key ]] || die "natlab-entry setup didn't print a WireGuard key: $setup_out"
 
@@ -117,7 +120,7 @@ cmd_up() {
   run_on_entry "$id" "/usr/local/sbin/natlab-entry peer --wg-key '$pi_wg' --ssh-key '$pi_ssh'" >/dev/null
 
   echo "==> attaching the Pi"
-  pi "sudo -n /usr/local/sbin/natlab aws attach --endpoint $entry:$port --peer '$entry_key' --v6-prefix $prefix --slot-ip $slot"
+  pi "sudo -n /usr/local/sbin/natlab aws attach --endpoint $entry:$port --peer '$entry_key' --v6-prefix $prefix --v6-public $delegated --slot-ip $slot"
   echo "==> up: on the Pi, sudo natlab preset aws-open (or aws-restricted, aws-portrestricted, aws-symmetric)"
 }
 
